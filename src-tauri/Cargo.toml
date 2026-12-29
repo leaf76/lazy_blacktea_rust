@@ -47,6 +47,11 @@ rusqlite = { version = "0.31", features = ["bundled", "functions"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 xattr = "1"
 
+# Linux-only: native GTK3 clipboard (wl_data_device) for GNOME Wayland without wlr-data-control
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+gdk = "0.18"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -139,28 +139,28 @@ export const copyTextToClipboard = async (
       warn({
         title,
         source,
-        message: `Backend clipboard write failed (${structured.message}); trying WebView fallback.`,
+        message: `Backend clipboard write failed (${structured.message}).`,
         code: structured.code,
         trace_id: structured.trace_id,
         serial: context.serial ?? null,
         route: context.route ?? null,
       });
     }
-  }
+  } else {
+    try {
+      await writeBrowser(text);
+      return { method: "navigator.clipboard", verified: false };
+    } catch (error) {
+      lastError = error;
+      const structured = normalizeStructuredError(error);
+      errors.push(`navigator.clipboard: ${structured.message}`);
+    }
 
-  try {
-    await writeBrowser(text);
-    return { method: "navigator.clipboard", verified: false };
-  } catch (error) {
-    lastError = error;
-    const structured = normalizeStructuredError(error);
-    errors.push(`navigator.clipboard: ${structured.message}`);
+    if (writeExec(text)) {
+      return { method: "document.execCommand", verified: false };
+    }
+    errors.push("document.execCommand: returned false");
   }
-
-  if (writeExec(text)) {
-    return { method: "document.execCommand", verified: false };
-  }
-  errors.push("document.execCommand: returned false");
 
   const diagnosticMessage = `Failed to copy text to clipboard (${errors.join("; ")}).`;
   recordFailure({

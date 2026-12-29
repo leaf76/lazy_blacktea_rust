@@ -447,13 +447,90 @@ fn run_linux_cli_verified(
 }
 
 #[cfg(target_os = "linux")]
+fn write_clipboard_linux_gtk<R: Runtime>(app: &AppHandle<R>, text: &str) -> StrategyOutcome {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<StrategyOutcome>(1);
+    let text_owned = text.to_string();
+
+    let dispatch_res = app.run_on_main_thread(move || {
+        if !gtk::is_initialized_main_thread() {
+            let _ = tx.send(StrategyOutcome::Failed(
+                "GTK is not initialized on the main thread".to_string(),
+            ));
+            return;
+        }
+        let Some(display) = gdk::Display::default() else {
+            let _ = tx.send(StrategyOutcome::Failed(
+                "GTK default display is unavailable".to_string(),
+            ));
+            return;
+        };
+
+        let clipboard = gtk::Clipboard::for_display(&display, &gdk::SELECTION_CLIPBOARD);
+        clipboard.set_text(&text_owned);
+        clipboard.store();
+        display.sync();
+
+        let display_name = display.name();
+        let outcome = match clipboard.wait_for_text() {
+            Some(actual) if clipboard_text_matches(&text_owned, actual.as_str()) => {
+                info!(
+                    display = %display_name,
+                    wayland = std::env::var_os("WAYLAND_DISPLAY").is_some(),
+                    text_len = text_owned.len(),
+                    "GTK clipboard selection stored and verified"
+                );
+                StrategyOutcome::Verified
+            }
+            Some(actual) => StrategyOutcome::Mismatch(format!(
+                "display {display_name}: expected {} bytes, gtk wait_for_text returned {} bytes",
+                text_owned.len(),
+                actual.len()
+            )),
+            None => StrategyOutcome::Mismatch(format!(
+                "display {display_name}: gtk wait_for_text returned empty clipboard"
+            )),
+        };
+        let _ = tx.send(outcome);
+    });
+
+    if let Err(err) = dispatch_res {
+        return StrategyOutcome::Failed(format!(
+            "failed to dispatch GTK clipboard to main thread: {err}"
+        ));
+    }
+
+    match rx.recv_timeout(CLIPBOARD_CMD_TIMEOUT) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            StrategyOutcome::Failed(format!("GTK main-thread clipboard wait failed: {err}"))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn write_clipboard_linux<R: Runtime>(
     app: &AppHandle<R>,
     text: &str,
     trace_id: &str,
 ) -> Result<ClipboardWriteResult, AppError> {
-    // On Linux, never run clipboard read_text on the UI main thread (X11 self-read deadlock).
-    // This command runs on a Tokio async worker thread.
+    // Primary strategy on Linux: use GTK3's native GtkClipboard on the GTK main thread.
+    // On GNOME/Mutter Wayland, compositors intentionally omit wlr-data-control / ext-data-control,
+    // causing arboard to fall back to a hidden unfocused XWayland window whose X11 selection is
+    // not bridged to native Wayland apps. GTK3 writes through the focused window's native
+    // wl_data_device seat serial on Wayland and native CLIPBOARD selection on X11.
+    let gtk_app = app.clone();
+    let gtk_text = text.to_string();
+    let mut gtk_strategy = move || write_clipboard_linux_gtk(&gtk_app, &gtk_text);
+
+    let wl_text = text.to_string();
+    let mut wl_copy_strategy = move || {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return StrategyOutcome::Failed("WAYLAND_DISPLAY not set".to_string());
+        }
+        run_linux_cli_verified("wl-copy", &[], "wl-paste", &["--no-newline"], &wl_text)
+    };
+
+    // Keep arboard (tauri_plugin) off the UI main thread to avoid X11 self-read deadlocks.
     let app_handle = app.clone();
     let plugin_text = text.to_string();
     let mut plugin_strategy = move || match app_handle.clipboard().write_text(plugin_text.clone()) {
@@ -471,14 +548,6 @@ fn write_clipboard_linux<R: Runtime>(
             }
         },
         Err(err) => StrategyOutcome::Failed(format!("plugin write_text failed: {err}")),
-    };
-
-    let wl_text = text.to_string();
-    let mut wl_copy_strategy = move || {
-        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return StrategyOutcome::Failed("WAYLAND_DISPLAY not set".to_string());
-        }
-        run_linux_cli_verified("wl-copy", &[], "wl-paste", &["--no-newline"], &wl_text)
     };
 
     let xclip_text = text.to_string();
@@ -503,9 +572,10 @@ fn write_clipboard_linux<R: Runtime>(
         )
     };
 
-    let mut strategies: [(&str, &mut dyn FnMut() -> StrategyOutcome); 4] = [
-        ("tauri_plugin", &mut plugin_strategy),
+    let mut strategies: [(&str, &mut dyn FnMut() -> StrategyOutcome); 5] = [
+        ("gtk_clipboard_main_thread", &mut gtk_strategy),
         ("linux_wl_copy", &mut wl_copy_strategy),
+        ("tauri_plugin", &mut plugin_strategy),
         ("linux_xclip", &mut xclip_strategy),
         ("linux_xsel", &mut xsel_strategy),
     ];

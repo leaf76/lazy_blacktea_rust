@@ -2188,6 +2188,8 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dirs",
+ "gdk",
+ "gtk",
  "mime_guess",
  "plist",
  "png 0.18.1",

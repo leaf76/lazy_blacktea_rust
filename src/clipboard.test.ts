@@ -43,30 +43,37 @@ describe("copyTextToClipboard", () => {
     expect(recordFailure).not.toHaveBeenCalled();
   });
 
-  it("falls back to navigator.clipboard and logs warning when backend fails", async () => {
+  it("rejects and records error without falling back to unverified WebView clipboard in Tauri", async () => {
     const writeViaBackend = vi.fn().mockRejectedValue({
       error: "Clipboard verification mismatch",
       code: "ERR_SYSTEM",
       trace_id: "trace-copy-1",
     });
     const writeViaBrowserClipboard = vi.fn().mockResolvedValue(undefined);
+    const writeViaExecCommand = vi.fn().mockReturnValue(true);
     const logWarning = vi.fn();
     const recordFailure = vi.fn();
 
-    const result = await copyTextToClipboard(
-      "4C291FDCG0007C",
-      { title: "Copy Device Info", source: "devices.copy_info", serial: "4C291FDCG0007C" },
-      {
-        isTauri: () => true,
-        writeViaBackend,
-        writeViaBrowserClipboard,
-        logWarning,
-        recordFailure,
-      },
-    );
+    await expect(
+      copyTextToClipboard(
+        "4C291FDCG0007C",
+        { title: "Copy Device Info", source: "devices.copy_info", serial: "4C291FDCG0007C" },
+        {
+          isTauri: () => true,
+          writeViaBackend,
+          writeViaBrowserClipboard,
+          writeViaExecCommand,
+          logWarning,
+          recordFailure,
+        },
+      ),
+    ).rejects.toMatchObject({
+      code: "ERR_SYSTEM",
+      trace_id: "trace-copy-1",
+    });
 
-    expect(result).toEqual({ method: "navigator.clipboard", verified: false });
-    expect(writeViaBrowserClipboard).toHaveBeenCalledWith("4C291FDCG0007C");
+    expect(writeViaBrowserClipboard).not.toHaveBeenCalled();
+    expect(writeViaExecCommand).not.toHaveBeenCalled();
     expect(logWarning).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "Copy Device Info",
@@ -74,7 +81,34 @@ describe("copyTextToClipboard", () => {
         trace_id: "trace-copy-1",
       }),
     );
-    expect(recordFailure).not.toHaveBeenCalled();
+    expect(recordFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects when Tauri backend returns unverified clipboard write", async () => {
+    const writeViaBackend = vi.fn().mockResolvedValue({
+      method: "gtk_clipboard_main_thread",
+      verified: false,
+    });
+    const writeViaBrowserClipboard = vi.fn().mockResolvedValue(undefined);
+    const logWarning = vi.fn();
+    const recordFailure = vi.fn();
+
+    await expect(
+      copyTextToClipboard(
+        "4C291FDCG0007C",
+        { title: "Copy Device Info", source: "devices.copy_info", serial: "4C291FDCG0007C" },
+        {
+          isTauri: () => true,
+          writeViaBackend,
+          writeViaBrowserClipboard,
+          logWarning,
+          recordFailure,
+        },
+      ),
+    ).rejects.toThrow("Failed to copy text to clipboard.");
+
+    expect(writeViaBrowserClipboard).not.toHaveBeenCalled();
+    expect(recordFailure).toHaveBeenCalledTimes(1);
   });
 
   it("falls back to document.execCommand when browser clipboard fails", async () => {

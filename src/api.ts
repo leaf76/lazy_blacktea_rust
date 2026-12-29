@@ -1004,15 +1004,19 @@ export const getAppBasicInfo = async (serial: string, packageName: string) => {
 
 export const getAppIcon = async (serial: string, packageName: string, apkPath?: string) => {
   const traceId = createTraceId();
-  return tauriInvoke<CommandResponse<AppIcon>>("get_app_icon", {
-    serial,
-    package_name: packageName,
-    packageName,
-    apk_path: apkPath,
-    apkPath,
-    trace_id: traceId,
-    traceId,
-  });
+  return tauriInvoke<CommandResponse<AppIcon>>(
+    "get_app_icon",
+    {
+      serial,
+      package_name: packageName,
+      packageName,
+      apk_path: apkPath,
+      apkPath,
+      trace_id: traceId,
+      traceId,
+    },
+    { recordError: false },
+  );
 };
 
 export const uninstallApp = async (
