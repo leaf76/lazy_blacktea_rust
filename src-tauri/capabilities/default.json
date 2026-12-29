@@ -6,6 +6,9 @@
   "permissions": [
     "core:default",
     "core:window:allow-create",
+    "core:window:allow-show",
+    "core:window:allow-unminimize",
+    "core:window:allow-set-focus",
     "core:webview:allow-create-webview-window",
     "process:default",
     "updater:default",

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ pub fn extract_split_apks(path: &str) -> Result<SplitApkBundle, String> {
     let mut extracted = Vec::new();
 
     for i in 0..archive.len() {
-        let mut file = archive
+        let file = archive
             .by_index(i)
             .map_err(|err| format!("Failed to read bundle: {err}"))?;
         let name = file
@@ -48,12 +48,13 @@ pub fn extract_split_apks(path: &str) -> Result<SplitApkBundle, String> {
         let target = temp_dir.path().join(file_name);
         let mut output =
             File::create(&target).map_err(|err| format!("Failed to extract apk: {err}"))?;
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer)
-            .map_err(|err| format!("Failed to read apk: {err}"))?;
-        output
-            .write_all(&buffer)
-            .map_err(|err| format!("Failed to write apk: {err}"))?;
+        const MAX_SPLIT_APK_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        let copied = std::io::copy(&mut file.take(MAX_SPLIT_APK_ENTRY_BYTES + 1), &mut output)
+            .map_err(|err| format!("Failed to extract apk: {err}"))?;
+        if copied > MAX_SPLIT_APK_ENTRY_BYTES {
+            let _ = fs::remove_file(&target);
+            return Err("APK entry exceeds maximum supported size".to_string());
+        }
         extracted.push(target.to_string_lossy().to_string());
     }
 
@@ -341,6 +342,7 @@ pub fn normalize_apk_path(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use zip::write::FileOptions;
 
     #[test]

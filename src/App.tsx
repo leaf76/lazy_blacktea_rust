@@ -13,12 +13,13 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openTauriDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import { copyTextToClipboard } from "./clipboard";
 import { ApkInspectionCard } from "./ApkInspectionCard";
@@ -227,13 +228,14 @@ import {
 import {
   APP_ERROR_RECORDED_EVENT,
   ERROR_RECORDS_STORAGE_KEY,
+  clearStoredErrorRecords,
   createInitialErrorState,
   errorRecordsReducer,
   inflateStoredErrorState,
   normalizeStructuredError,
   parseStoredErrorState,
+  readStoredErrorRecords,
   recordExternalAppError,
-  sanitizeErrorStateForStorage,
   type ErrorRecord,
 } from "./errorRecords";
 import {
@@ -273,7 +275,6 @@ import {
   splitDeviceSerialsByPlatform,
   withDeviceGroups,
   type DeviceContextActionId,
-  type DeviceInfoCopyItem,
   type DeviceItemInfoFieldId,
   type DeviceQuickMenuSource,
 } from "./deviceUtils";
@@ -966,7 +967,11 @@ function App() {
   });
 
   useEffect(() => {
-    localStorage.setItem("lazy_blacktea_files_view_mode_v1", filesViewMode);
+    try {
+      localStorage.setItem("lazy_blacktea_files_view_mode_v1", filesViewMode);
+    } catch {
+      // Ignore storage quota/privacy errors.
+    }
   }, [filesViewMode]);
 
   useEffect(() => {
@@ -1170,7 +1175,11 @@ function App() {
   const uiAutoSyncLastErrorRef = useRef<string | null>(null);
 
   useEffect(() => {
-    localStorage.setItem("lazy_blacktea_ui_inspector_zoom_v2", String(uiZoom));
+    try {
+      localStorage.setItem("lazy_blacktea_ui_inspector_zoom_v2", String(uiZoom));
+    } catch {
+      // Ignore storage quota/privacy errors.
+    }
   }, [uiZoom]);
 
   const [uiScreenshotSize, setUiScreenshotSize] = useState({ width: 0, height: 0 });
@@ -1195,8 +1204,11 @@ function App() {
     triggerLeft: number;
     triggerRight: number;
     title: string;
-    items: DeviceInfoCopyItem[];
   } | null>(null);
+  const deviceContextSubmenuOpenRef = useRef(false);
+  useEffect(() => {
+    deviceContextSubmenuOpenRef.current = Boolean(deviceContextSubmenu);
+  }, [deviceContextSubmenu]);
   const deviceContextMenuRef = useRef<HTMLDivElement | null>(null);
   const deviceContextSubmenuRef = useRef<HTMLDivElement | null>(null);
   const deviceContextMenuTriggerRef = useRef<HTMLElement | null>(null);
@@ -1360,14 +1372,11 @@ function App() {
   );
   const [githubReportPendingByKey, setGithubReportPendingByKey] = useState<Record<string, boolean>>({});
   const [diagnosticsExporting, setDiagnosticsExporting] = useState(false);
+  const [lastDiagnosticsBundlePath, setLastDiagnosticsBundlePath] = useState<string | null>(null);
   const taskStateRef = useRef(taskState);
-  const errorStateRef = useRef(errorState);
   useEffect(() => {
     taskStateRef.current = taskState;
   }, [taskState]);
-  useEffect(() => {
-    errorStateRef.current = errorState;
-  }, [errorState]);
   const logcatOutputRef = useRef<HTMLDivElement>(null);
   const uiScreenshotImgRef = useRef<HTMLImageElement | null>(null);
   const uiBoundsCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1499,38 +1508,34 @@ function App() {
       dispatchErrors({ type: "ERROR_ADD", record: detail });
     };
 
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== ERROR_RECORDS_STORAGE_KEY) {
+        return;
+      }
+      if (!event.newValue) {
+        dispatchErrors({ type: "ERROR_CLEAR" });
+        return;
+      }
+      const parsed = parseStoredErrorState(event.newValue);
+      if (!parsed) {
+        return;
+      }
+      const inflated = inflateStoredErrorState(parsed);
+      dispatchErrors({ type: "ERROR_SET_ALL", items: inflated.items, max_items: inflated.max_items });
+    };
+
     window.addEventListener(APP_ERROR_RECORDED_EVENT, handleRecordedError as EventListener);
+    window.addEventListener("storage", handleStorage);
     return () => {
       window.removeEventListener(APP_ERROR_RECORDED_EVENT, handleRecordedError as EventListener);
+      window.removeEventListener("storage", handleStorage);
     };
   }, []);
 
   useEffect(() => {
-    const handleWindowError = (event: ErrorEvent) => {
-      recordExternalAppError({
-        title: "Unhandled Window Error",
-        source: "frontend.onerror",
-        error: event.error ?? event.message,
-        route: currentRoute,
-      });
-    };
-
-    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
-      recordExternalAppError({
-        title: "Unhandled Promise Rejection",
-        source: "frontend.unhandledrejection",
-        error: event.reason,
-        route: currentRoute,
-      });
-    };
-
-    window.addEventListener("error", handleWindowError);
-    window.addEventListener("unhandledrejection", handleUnhandledRejection);
-    return () => {
-      window.removeEventListener("error", handleWindowError);
-      window.removeEventListener("unhandledrejection", handleUnhandledRejection);
-    };
-  }, [currentRoute]);
+    setDeviceContextMenu(null);
+    setDeviceContextSubmenu(null);
+  }, [location.pathname]);
 
   useEffect(() => {
     if (!isBugreportLogViewer) {
@@ -2375,43 +2380,6 @@ function App() {
     };
   }, []);
 
-  const errorPersistTimerRef = useRef<number | null>(null);
-  useEffect(() => {
-    if (errorPersistTimerRef.current != null) {
-      window.clearTimeout(errorPersistTimerRef.current);
-    }
-    errorPersistTimerRef.current = window.setTimeout(() => {
-      try {
-        const stored = sanitizeErrorStateForStorage(errorState);
-        localStorage.setItem(ERROR_RECORDS_STORAGE_KEY, JSON.stringify(stored));
-      } catch (error) {
-        console.warn("Failed to persist Task Center error state to storage.", error);
-      }
-    }, 1200);
-    return () => {
-      if (errorPersistTimerRef.current != null) {
-        window.clearTimeout(errorPersistTimerRef.current);
-      }
-    };
-  }, [errorState]);
-
-  useEffect(() => {
-    const flush = () => {
-      try {
-        const stored = sanitizeErrorStateForStorage(errorStateRef.current);
-        localStorage.setItem(ERROR_RECORDS_STORAGE_KEY, JSON.stringify(stored));
-      } catch (error) {
-        console.warn("Failed to persist Task Center error state to storage.", error);
-      }
-    };
-    window.addEventListener("beforeunload", flush);
-    window.addEventListener("pagehide", flush);
-    return () => {
-      window.removeEventListener("beforeunload", flush);
-      window.removeEventListener("pagehide", flush);
-    };
-  }, []);
-
   const apkInstallerPersistTimerRef = useRef<number | null>(null);
   useEffect(() => {
     const key = APK_INSTALLER_STORAGE_KEY;
@@ -2975,7 +2943,7 @@ function App() {
     });
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        if (deviceContextSubmenu) {
+        if (deviceContextSubmenuOpenRef.current) {
           setDeviceContextSubmenu(null);
           return;
         }
@@ -3001,7 +2969,7 @@ function App() {
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("scroll", handleScroll, true);
     };
-  }, [deviceContextMenu, deviceContextSubmenu]);
+  }, [deviceContextMenu]);
 
   useEffect(() => {
     if (!deviceContextSubmenu) {
@@ -3167,10 +3135,30 @@ function App() {
       route: currentRoute,
     });
 
+  const openDialog = (async (options?: Parameters<typeof openTauriDialog>[0]) => {
+    try {
+      return await openTauriDialog(options);
+    } catch (error) {
+      recordAppError({
+        title: "Open File Dialog",
+        source: "dialog.open",
+        error,
+      });
+      pushToast(`Unable to open file dialog: ${formatError(error)}`, "error");
+      return null;
+    }
+  }) as typeof openTauriDialog;
+
   const openIssueUrl = async (url: string) => {
     const result = await openGithubIssueUrl(url, {
       openUrl,
-      openWindow: (targetUrl) => window.open(targetUrl, "_blank", "noopener,noreferrer"),
+      openWindow: (targetUrl) => {
+        const popup = window.open(targetUrl, "_blank");
+        if (popup) {
+          popup.opener = null;
+        }
+        return popup;
+      },
       copyText: async (text) => {
         await copyTextToClipboard(text, {
           title: "Copy GitHub Issue URL",
@@ -3186,7 +3174,6 @@ function App() {
           title: "Open GitHub Issue",
           source: "github.open_issue",
           error,
-          message: "Failed to open GitHub issue in browser.",
         });
       },
     });
@@ -3199,8 +3186,9 @@ function App() {
     }
     setDiagnosticsExporting(true);
     try {
-      const response = await exportDiagnosticsBundle(undefined, errorStateRef.current.items);
+      const response = await exportDiagnosticsBundle(undefined, readStoredErrorRecords());
       const bundlePath = response.data.trim();
+      setLastDiagnosticsBundlePath(bundlePath || null);
       pushToast(
         bundlePath ? `Diagnostics exported: ${bundlePath}` : "Diagnostics bundle exported.",
         "info",
@@ -3234,7 +3222,7 @@ function App() {
     let diagnosticsError: string | null = null;
 
     try {
-      const response = await exportDiagnosticsBundle(undefined, errorStateRef.current.items);
+      const response = await exportDiagnosticsBundle(undefined, readStoredErrorRecords());
       diagnosticsPath = response.data.trim() || null;
     } catch (error) {
       diagnosticsError = formatError(error);
@@ -3627,21 +3615,58 @@ function App() {
   };
 
   const openExternalPath = async (path: string) => {
+    const trimmed = path.trim();
+    if (!trimmed) {
+      pushToast("Path is empty.", "error");
+      return;
+    }
     try {
-      await openPath(path);
+      await openPath(trimmed);
     } catch (error) {
+      recordAppError({
+        title: "Open Path",
+        source: "opener.open_path",
+        error,
+      });
       pushToast(formatError(error), "error");
     }
   };
 
-  const handleCopyCompletionOutputPath = async (path: string) => {
+  const handleCopyCompletionOutputPath = async (path: string, serial?: string | null) => {
     try {
       await copyTextToClipboard(path, {
         title: "Copy Output Path",
         source: "tasks.copy_output_path",
+        serial: serial ?? activeSerial,
         route: currentRoute,
       });
       pushToast("Path copied.", "info");
+    } catch (error) {
+      pushToast(`Copy failed: ${formatError(error)}`, "error");
+    }
+  };
+
+  const handleCopyErrorRecordDetails = async (record: ErrorRecord) => {
+    const details = [
+      `Title: ${record.title}`,
+      `Source: ${record.source}`,
+      `Time: ${new Date(record.created_at).toISOString()}`,
+      record.code ? `Code: ${record.code}` : null,
+      record.trace_id ? `Trace ID: ${record.trace_id}` : null,
+      record.serial ? `Serial: ${record.serial}` : null,
+      record.route ? `Route: ${record.route}` : null,
+      `Message: ${record.message}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    try {
+      await copyTextToClipboard(details, {
+        title: "Copy Error Details",
+        source: "tasks.copy_error_details",
+        serial: record.serial ?? activeSerial,
+        route: currentRoute,
+      });
+      pushToast("Error details copied.", "info");
     } catch (error) {
       pushToast(`Copy failed: ${formatError(error)}`, "error");
     }
@@ -4086,7 +4111,7 @@ function App() {
     void startDeviceTracking().catch((error) => warnThrottled(error, "Device tracking start failed."));
     void refreshDeviceSummaryOnce(false);
     return () => {
-      void unlisten.then((unlisten) => unlisten());
+      void unlisten.then((unlisten) => unlisten()).catch(() => null);
       void stopDeviceTracking().catch(() => null);
     };
   }, [config?.adb.command_path]);
@@ -4974,34 +4999,34 @@ function App() {
     });
 
     return () => {
-      void unlistenLogcat.then((unlisten) => unlisten());
+      void unlistenLogcat.then((unlisten) => unlisten()).catch(() => null);
       if (logcatFlushTimerRef.current != null) {
         window.clearTimeout(logcatFlushTimerRef.current);
         logcatFlushTimerRef.current = null;
       }
       logcatPendingRef.current = {};
-      void unlistenPerf.then((unlisten) => unlisten());
+      void unlistenPerf.then((unlisten) => unlisten()).catch(() => null);
       if (perfFlushTimerRef.current != null) {
         window.clearTimeout(perfFlushTimerRef.current);
         perfFlushTimerRef.current = null;
       }
       perfPendingRef.current = [];
-      void unlistenNetProfiler.then((unlisten) => unlisten());
+      void unlistenNetProfiler.then((unlisten) => unlisten()).catch(() => null);
       if (netFlushTimerRef.current != null) {
         window.clearTimeout(netFlushTimerRef.current);
         netFlushTimerRef.current = null;
       }
       netPendingRef.current = [];
-      void unlistenTerminal.then((unlisten) => unlisten());
+      void unlistenTerminal.then((unlisten) => unlisten()).catch(() => null);
       if (terminalFlushTimerRef.current != null) {
         window.clearTimeout(terminalFlushTimerRef.current);
         terminalFlushTimerRef.current = null;
       }
       terminalPendingRef.current = {};
-      void unlistenFileTransferProgress.then((unlisten) => unlisten());
-      void unlistenApkInstallEvent.then((unlisten) => unlisten());
-      void unlistenBugreportProgress.then((unlisten) => unlisten());
-      void unlistenBugreportComplete.then((unlisten) => unlisten());
+      void unlistenFileTransferProgress.then((unlisten) => unlisten()).catch(() => null);
+      void unlistenApkInstallEvent.then((unlisten) => unlisten()).catch(() => null);
+      void unlistenBugreportProgress.then((unlisten) => unlisten()).catch(() => null);
+      void unlistenBugreportComplete.then((unlisten) => unlisten()).catch(() => null);
     };
   }, [activeSerial]);
 
@@ -5161,6 +5186,7 @@ function App() {
     } else {
       lastSelectedIndexRef.current = null;
     }
+    setDeviceContextSubmenu(null);
     setDeviceContextMenu({
       x: anchorX,
       y: anchorY,
@@ -5183,6 +5209,7 @@ function App() {
     }
     const rect = event.currentTarget.getBoundingClientRect();
     deviceContextMenuTriggerRef.current = event.currentTarget;
+    setDeviceContextSubmenu(null);
     setDeviceContextMenu({
       x: rect.left + rect.width / 2,
       y: rect.bottom + 6,
@@ -7377,7 +7404,7 @@ function App() {
       return;
     }
     try {
-      await cancelApkInstall(activeApkInstallTraceId, { recordError: false });
+      await cancelApkInstall(activeApkInstallTraceId);
       pushToast("Cancelling APK install…", "info");
     } catch (error) {
       pushToast(formatError(error), "error");
@@ -7545,10 +7572,19 @@ function App() {
 
     let failed = 0;
     for (const path of paths) {
+      const trimmed = path.trim();
+      if (!trimmed) {
+        continue;
+      }
       try {
-        await openPath(path);
+        await openPath(trimmed);
       } catch (error) {
         failed += 1;
+        recordAppError({
+          title: "Open Bugreport Output",
+          source: "bugreport.open_output",
+          error,
+        });
         pushToast(formatError(error), "error");
       }
     }
@@ -8877,6 +8913,12 @@ function App() {
         typeof event.payload === "string" && event.payload.trim()
           ? event.payload
           : "Unable to open popup window.";
+      recordAppError({
+        title: "Open Logcat Popup",
+        source: "logcat.popup_window",
+        message,
+        serial,
+      });
       pushToast(message, "error");
     });
     return "opened";
@@ -8901,6 +8943,11 @@ function App() {
         typeof event.payload === "string" && event.payload.trim()
           ? event.payload
           : "Unable to open popup window.";
+      recordAppError({
+        title: "Open Bugreport Popup",
+        source: "bugreport.popup_window",
+        message,
+      });
       pushToast(message, "error");
     });
   };
@@ -8908,19 +8955,26 @@ function App() {
   const handleOpenBugreportLogPopup = async () => {
     try {
       if (!isTauriRuntime()) {
-        const popup = window.open(
-          buildBugreportPopupHash(),
-          "_blank",
-          "noopener,noreferrer",
-        );
+        const popup = window.open(buildBugreportPopupHash(), "_blank");
         if (!popup) {
+          recordAppError({
+            title: "Open Bugreport Popup",
+            source: "bugreport.popup_window",
+            message: "Unable to open popup window.",
+          });
           pushToast("Unable to open popup window.", "error");
           return;
         }
+        popup.opener = null;
         return;
       }
       await openBugreportPopupWindow();
     } catch (error) {
+      recordAppError({
+        title: "Open Bugreport Popup",
+        source: "bugreport.popup_window",
+        error,
+      });
       pushToast(formatError(error), "error");
     }
   };
@@ -8983,20 +9037,33 @@ function App() {
 
     if (!isTauriRuntime()) {
       openable.forEach((serial) => {
-        const popup = window.open(buildLogcatPopupHash(serial), "_blank", "noopener,noreferrer");
+        const popup = window.open(buildLogcatPopupHash(serial), "_blank");
         if (popup) {
+          popup.opener = null;
           opened += 1;
         } else {
           failed += 1;
+          recordAppError({
+            title: "Open Logcat Popup",
+            source: "logcat.popup_window",
+            message: "Unable to open popup window.",
+            serial,
+          });
         }
       });
     } else {
       const results = await Promise.allSettled(
         openable.map(async (serial) => openOrFocusLogcatPopupWindow(serial)),
       );
-      results.forEach((result) => {
+      results.forEach((result, index) => {
         if (result.status === "rejected") {
           failed += 1;
+          recordAppError({
+            title: "Open Logcat Popup",
+            source: "logcat.popup_window",
+            error: result.reason,
+            serial: openable[index] ?? null,
+          });
           return;
         }
         if (result.value === "focused") {
@@ -9879,7 +9946,7 @@ function App() {
     });
 
     return () => {
-      void unlistenPromise.then((unlisten) => unlisten());
+      void unlistenPromise.then((unlisten) => unlisten()).catch(() => null);
     };
   }, []);
 
@@ -11619,12 +11686,16 @@ function App() {
     }
   };
 
-  const copyDeviceInfoValue = async (value: string, successMessage: string) => {
+  const copyDeviceInfoValue = async (
+    value: string,
+    successMessage: string,
+    options?: { serial?: string | null; source?: string; title?: string },
+  ) => {
     try {
       await copyTextToClipboard(value, {
-        title: "Copy Device Info",
-        source: "devices.copy_info",
-        serial: deviceContextMenu?.serial ?? activeSerial,
+        title: options?.title ?? "Copy Device Info",
+        source: options?.source ?? "devices.copy_info",
+        serial: options?.serial ?? deviceContextMenu?.serial ?? activeSerial,
         route: currentRoute,
       });
       pushToast(successMessage, "info");
@@ -11648,12 +11719,13 @@ function App() {
     text: string,
     successMessage: string,
     copiedKey: string,
+    serial?: string | null,
   ) => {
     try {
       await copyTextToClipboard(text, {
         title: "Copy Dashboard Info",
         source: "dashboard.copy",
-        serial: activeSerial,
+        serial: serial ?? activeSerial,
         route: currentRoute,
       });
       markDashboardCopied(copiedKey);
@@ -11915,6 +11987,16 @@ function App() {
     return `Recording in progress on ${selectedRunningScreenRecords.length} selected devices.`;
   }, [selectedRunningScreenRecords]);
 
+  const deviceContextMenuTarget = deviceContextMenu
+    ? devices.find((device) => device.summary.serial === deviceContextMenu.serial) ??
+      (selectedSerials.length === 1
+        ? devices.find((device) => device.summary.serial === selectedSerials[0]) ?? null
+        : null)
+    : null;
+  const deviceContextMenuCopyItems = deviceContextMenuTarget
+    ? buildDeviceInfoCopyItems(deviceContextMenuTarget)
+    : [];
+
   const deviceActionCatalog: DeviceCatalogActionEntry[] = [
     {
       id: "set_primary",
@@ -11936,7 +12018,7 @@ function App() {
       section: "selection",
       scope: "single",
       hideWhenOutOfScope: true,
-      disabled: busy || selectedCount !== 1,
+      disabled: busy || selectedCount !== 1 || deviceContextMenuCopyItems.length === 0,
       onSelect: () => {},
     },
     {
@@ -12074,9 +12156,17 @@ function App() {
   const deviceContextMenuSections = deviceContextMenu
     ? buildDeviceQuickMenuActions({
         source: deviceContextMenu.source,
-        scopeKind: selectedSerials.length > 1 ? "multi" : "single",
+        scopeKind:
+          deviceContextMenu.source === "task"
+            ? "single"
+            : selectedSerials.length > 1
+              ? "multi"
+              : "single",
         outputPath: deviceContextMenu.outputPath,
-        actions: visibleDeviceContextActions.map(({ onSelect: _onSelect, ...action }) => action),
+        actions:
+          deviceContextMenu.source === "task"
+            ? []
+            : visibleDeviceContextActions.map(({ onSelect: _onSelect, ...action }) => action),
       })
     : [];
   const deviceContextMenuActionCount = deviceContextMenuSections.reduce(
@@ -12116,15 +12206,11 @@ function App() {
         margin: 10,
       })
     : null;
-  const deviceContextMenuTarget = deviceContextMenu
-    ? devices.find((device) => device.summary.serial === (selectedSerials[0] ?? deviceContextMenu.serial)) ?? null
-    : null;
   const deviceContextMenuHeaderTitle = deviceContextMenu
-    ? selectedSerials.length > 1
+    ? deviceContextMenu.source !== "task" && selectedSerials.length > 1
       ? `${selectedSerials.length} selected devices`
       : deviceContextMenuTarget?.detail?.model ??
         deviceContextMenuTarget?.summary.model ??
-        selectedSerials[0] ??
         deviceContextMenu.serial
     : "";
   const deviceContextMenuHeaderSub = deviceContextMenu
@@ -12132,31 +12218,25 @@ function App() {
       ? "Task actions for this device"
       : selectedSerials.length > 1
         ? `${selectedOnlineCount}/${selectedCount} online in current selection`
-        : formatPrimaryDeviceLabel(selectedSerials[0] ?? deviceContextMenu.serial, deviceContextMenuTarget)
+        : formatPrimaryDeviceLabel(deviceContextMenu.serial, deviceContextMenuTarget)
     : "";
-  const deviceContextMenuCopyItems = deviceContextMenuTarget
-    ? buildDeviceInfoCopyItems(deviceContextMenuTarget)
-    : [];
-  const deviceContextSubmenuPosition = deviceContextSubmenu
-    ? computeContextSubmenuLayout({
-        triggerLeft: deviceContextSubmenu.triggerLeft,
-        triggerRight: deviceContextSubmenu.triggerRight,
-        triggerTop: deviceContextSubmenu.y,
-        menuWidth: 250,
-        desiredMenuHeight: Math.max(64, 44 + deviceContextSubmenu.items.length * 36),
-        viewportWidth: window.innerWidth,
-        viewportHeight: window.innerHeight,
-        margin: 10,
-        gutter: 8,
-      })
-    : null;
+  const deviceContextSubmenuPosition =
+    deviceContextSubmenu && deviceContextMenuCopyItems.length > 0
+      ? computeContextSubmenuLayout({
+          triggerLeft: deviceContextSubmenu.triggerLeft,
+          triggerRight: deviceContextSubmenu.triggerRight,
+          triggerTop: deviceContextSubmenu.y,
+          menuWidth: 250,
+          desiredMenuHeight: Math.max(64, 44 + deviceContextMenuCopyItems.length * 36),
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+          margin: 10,
+          gutter: 8,
+        })
+      : null;
 
   const openDeviceInfoCopySubmenu = (triggerElement: HTMLElement) => {
-    if (!deviceContextMenuTarget) {
-      return;
-    }
-    const items = buildDeviceInfoCopyItems(deviceContextMenuTarget);
-    if (!items.length) {
+    if (!deviceContextMenuTarget || !deviceContextMenuCopyItems.length) {
       return;
     }
     const rect = triggerElement.getBoundingClientRect();
@@ -12166,7 +12246,6 @@ function App() {
       triggerLeft: rect.left,
       triggerRight: rect.right,
       title: "Copy Device Info",
-      items,
     });
   };
 
@@ -12264,7 +12343,7 @@ function App() {
     ) => {
       const key = `variant:${card.id}:${field.id}:${variant.serial}`;
       const value = buildDashboardPlainValueText(variant.value);
-      void copyDashboardText(value, `${field.label} value copied.`, key);
+      void copyDashboardText(value, `${field.label} value copied.`, key, variant.serial);
     };
 
     const handleCopyDashboardVariantValue = (
@@ -12274,7 +12353,7 @@ function App() {
     ) => {
       const key = `variant-value:${card.id}:${field.id}:${variant.serial}`;
       const value = buildDashboardPlainValueText(variant.value);
-      void copyDashboardText(value, `${field.label} value copied.`, key);
+      void copyDashboardText(value, `${field.label} value copied.`, key, variant.serial);
     };
 
     const handleCopyDashboardVariantSerial = (
@@ -12284,13 +12363,13 @@ function App() {
     ) => {
       const key = `variant-serial:${card.id}:${field.id}:${variant.serial}`;
       const serial = buildDashboardPlainValueText(variant.serial);
-      void copyDashboardText(serial, "Serial copied.", key);
+      void copyDashboardText(serial, "Serial copied.", key, variant.serial);
     };
 
     const handleCopyDashboardDeviceSerial = (serial: string) => {
       const key = `device-serial:${serial}`;
       const value = buildDashboardPlainValueText(serial);
-      void copyDashboardText(value, "Serial copied.", key);
+      void copyDashboardText(value, "Serial copied.", key, serial);
     };
 
     const handleCopyDashboardPrimaryName = () => {
@@ -12299,7 +12378,7 @@ function App() {
       }
       const key = "field-primary-name:overview:primary_device";
       const value = buildDashboardPlainValueText(primaryDeviceParts.name);
-      void copyDashboardText(value, "Primary device name copied.", key);
+      void copyDashboardText(value, "Primary device name copied.", key, primaryDeviceParts.serial);
     };
 
     const handleCopyDashboardPrimarySn = () => {
@@ -12308,20 +12387,25 @@ function App() {
       }
       const key = "field-primary-sn:overview:primary_device";
       const value = buildDashboardPlainValueText(primaryDeviceParts.serial);
-      void copyDashboardText(value, "Primary device SN copied.", key);
+      void copyDashboardText(value, "Primary device SN copied.", key, primaryDeviceParts.serial);
     };
+
+    const isDashboardFieldVariantVisibleForCopy = (
+      cardId: DashboardCardId,
+      fieldId: DashboardFieldId,
+    ) => dashboardDeviceSections.length > 0 || isDashboardVariantVisible(cardId, fieldId);
 
     const handleCopyDashboardCard = (card: DashboardCardView) => {
       const key = `card:${card.id}`;
       const markdown = buildDashboardCardMarkdown(card, {
-        isFieldVariantVisible: isDashboardVariantVisible,
+        isFieldVariantVisible: isDashboardFieldVariantVisibleForCopy,
       });
       void copyDashboardText(markdown, `${card.title} copied.`, key);
     };
 
     const handleCopyDashboardVisible = () => {
       const markdown = buildDashboardVisibleMarkdown(visibleDashboardCards, {
-        isFieldVariantVisible: isDashboardVariantVisible,
+        isFieldVariantVisible: isDashboardFieldVariantVisibleForCopy,
       });
       if (!markdown) {
         pushToast("Nothing visible to copy.", "error");
@@ -13257,7 +13341,13 @@ function App() {
                       <button
                         type="button"
                         className="ghost"
-                        onClick={() => void copyDeviceInfoValue(result.trace_id, "Trace ID copied.")}
+                        onClick={() =>
+                          void copyDeviceInfoValue(result.trace_id, "Trace ID copied.", {
+                            serial: result.serial,
+                            source: "ios.profile.copy_trace_id",
+                            title: "Copy Trace ID",
+                          })
+                        }
                       >
                         Copy
                       </button>
@@ -14086,13 +14176,38 @@ function App() {
                       </button>
                       <button
                         className="ghost"
-                        onClick={() => dispatchErrors({ type: "ERROR_CLEAR" })}
+                        onClick={() => {
+                          clearStoredErrorRecords();
+                          dispatchErrors({ type: "ERROR_CLEAR" });
+                        }}
                         disabled={errorState.items.length === 0}
                       >
                         Clear errors
                       </button>
                     </div>
                   </div>
+
+                  {lastDiagnosticsBundlePath && (
+                    <div className="inline-alert info" role="status">
+                      <span>Diagnostics bundle: <code>{lastDiagnosticsBundlePath}</code></span>
+                      <div className="button-row compact">
+                        <button
+                          type="button"
+                          className="ghost"
+                          onClick={() => void openExternalPath(lastDiagnosticsBundlePath)}
+                        >
+                          Open
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          onClick={() => void handleCopyCompletionOutputPath(lastDiagnosticsBundlePath)}
+                        >
+                          Copy path
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {taskState.items.length === 0 ? (
                     <section className="panel empty-state">
@@ -14254,6 +14369,7 @@ function App() {
                               <div className="task-device-main">
                                 <strong>{record.title}</strong>
                                 <span className="status-pill error">error</span>
+                                {record.code && <span className="badge">{record.code}</span>}
                                 <span className="muted">{new Date(record.created_at).toLocaleString()}</span>
                                 <span className="muted">{record.source}</span>
                                 {record.trace_id && <span className="muted">{record.trace_id}</span>}
@@ -14262,6 +14378,13 @@ function App() {
                                 <span className="muted">{record.message}</span>
                               </div>
                               <div className="task-device-meta">
+                                <button
+                                  type="button"
+                                  className="ghost"
+                                  onClick={() => void handleCopyErrorRecordDetails(record)}
+                                >
+                                  Copy
+                                </button>
                                 <button
                                   className="ghost"
                                   onClick={() => void handleReportErrorRecord(record)}
@@ -14358,21 +14481,7 @@ function App() {
                   onClearGroupAssignment={handleClearGroupAssignment}
                   onApplyDeviceGroupFilter={applyDeviceGroupFilter}
                   onClearDeviceGroupFilter={clearDeviceGroupFilter}
-                  deviceContextMenu={deviceContextMenu}
-                  deviceContextMenuPosition={deviceContextMenuPosition}
-                  deviceContextMenuRef={deviceContextMenuRef}
-                  onCloseDeviceContextMenu={handleCloseDeviceContextMenu}
-                  deviceContextMenuHeaderTitle={deviceContextMenuHeaderTitle}
-                  deviceContextMenuHeaderSub={deviceContextMenuHeaderSub}
-                  deviceContextMenuSections={deviceContextMenuSections}
-                  deviceActionCatalogMap={deviceActionCatalogMap}
-                  onOpenDeviceInfoCopySubmenu={openDeviceInfoCopySubmenu}
-                  onOpenExternalPath={openExternalPath}
-                  deviceContextSubmenu={deviceContextSubmenu}
-                  deviceContextSubmenuPosition={deviceContextSubmenuPosition}
-                  deviceContextSubmenuRef={deviceContextSubmenuRef}
-                  deviceContextMenuCopyItemsCount={deviceContextMenuCopyItems.length}
-                  onCopyDeviceInfoValue={copyDeviceInfoValue}
+                  isDeviceContextMenuOpen={Boolean(deviceContextMenu)}
                 />
                 </Suspense>
               }
@@ -16062,7 +16171,10 @@ function App() {
                         <button className="ghost" onClick={() => void openExternalPath(item.path)}>
                           Open
                         </button>
-                        <button className="ghost" onClick={() => void handleCopyCompletionOutputPath(item.path)}>
+                        <button
+                          className="ghost"
+                          onClick={() => void handleCopyCompletionOutputPath(item.path, item.serial)}
+                        >
                           Copy path
                         </button>
                       </div>
@@ -16969,6 +17081,117 @@ function App() {
         open={shortcutsOverlayOpen}
         onClose={() => setShortcutsOverlayOpen(false)}
       />
+
+      {deviceContextMenu &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <>
+            <div className="context-menu-backdrop" onClick={handleCloseDeviceContextMenu} />
+            <div
+              ref={deviceContextMenuRef}
+              className="context-menu context-menu-scrollable"
+              style={{
+                top: deviceContextMenuPosition?.top ?? deviceContextMenu.y,
+                left: deviceContextMenuPosition?.left ?? deviceContextMenu.x,
+                maxHeight: deviceContextMenuPosition?.maxHeight,
+                width: 230,
+              }}
+            >
+              <div className="context-menu-header">
+                <span className="context-menu-header-title">{deviceContextMenuHeaderTitle}</span>
+                <span className="context-menu-header-sub">{deviceContextMenuHeaderSub}</span>
+              </div>
+              {deviceContextMenuSections.map((section, index) => (
+                <div key={section.id}>
+                  {index > 0 && <div className="context-menu-sep" />}
+                  <div className="context-menu-section-label">{section.title}</div>
+                  {section.actions.map((action) => {
+                    const catalogAction = deviceActionCatalogMap.get(action.id);
+                    const disabled =
+                      action.disabled ||
+                      (action.id === "open_output" && !deviceContextMenu.outputPath) ||
+                      (action.id === "copy_device_info" && deviceContextMenuCopyItems.length === 0) ||
+                      (!catalogAction && action.id !== "open_output");
+                    const hasSubmenu = action.id === "copy_device_info";
+                    return (
+                      <button
+                        key={action.id}
+                        type="button"
+                        className={`context-menu-item${action.tone === "danger" ? " danger" : ""}${hasSubmenu ? " has-submenu" : ""}`}
+                        onClick={(event) => {
+                          if (hasSubmenu) {
+                            event.stopPropagation();
+                            openDeviceInfoCopySubmenu(event.currentTarget);
+                            return;
+                          }
+                          if (action.id === "open_output") {
+                            if (deviceContextMenu.outputPath) {
+                              void openExternalPath(deviceContextMenu.outputPath);
+                            }
+                          } else {
+                            catalogAction?.onSelect();
+                          }
+                          handleCloseDeviceContextMenu();
+                        }}
+                        disabled={disabled}
+                      >
+                        {hasSubmenu ? (
+                          <>
+                            <span className="context-menu-item-label">{action.label}</span>
+                            <span className="context-menu-item-caret" aria-hidden="true">
+                              ›
+                            </span>
+                          </>
+                        ) : (
+                          action.label
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+            {deviceContextSubmenu && deviceContextMenuCopyItems.length > 0 && (
+              <div
+                ref={deviceContextSubmenuRef}
+                className="context-menu context-menu-submenu"
+                style={{
+                  top: deviceContextSubmenuPosition?.top ?? deviceContextSubmenu.y,
+                  left: deviceContextSubmenuPosition?.left ?? deviceContextSubmenu.x,
+                  maxHeight: deviceContextSubmenuPosition?.maxHeight,
+                  width: 250,
+                }}
+              >
+                <div className="context-menu-header">
+                  <span className="context-menu-header-title">{deviceContextSubmenu.title}</span>
+                  <span className="context-menu-header-sub">
+                    {`${deviceContextMenuCopyItems.length} copy options`}
+                  </span>
+                </div>
+                {deviceContextMenuCopyItems.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="context-menu-item"
+                    onClick={() => {
+                      void copyDeviceInfoValue(
+                        item.value,
+                        item.id === "all" ? "Device info copied." : `${item.label} copied.`,
+                        {
+                          serial: deviceContextMenuTarget?.summary.serial ?? deviceContextMenu.serial,
+                        },
+                      );
+                      handleCloseDeviceContextMenu();
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </>,
+          document.body,
+        )}
 
       <div className="toast-stack" role="status" aria-live="polite">
         {toasts.map((toast) => (

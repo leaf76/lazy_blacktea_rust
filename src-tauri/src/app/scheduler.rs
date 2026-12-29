@@ -17,9 +17,9 @@ impl GlobalSemaphore {
     }
 
     pub fn acquire(self: &Arc<Self>) -> GlobalPermit {
-        let mut used = self.used.lock().expect("semaphore lock poisoned");
+        let mut used = self.used.lock().unwrap_or_else(|err| err.into_inner());
         while *used >= self.limit {
-            used = self.cv.wait(used).expect("semaphore lock poisoned");
+            used = self.cv.wait(used).unwrap_or_else(|err| err.into_inner());
         }
         *used += 1;
         GlobalPermit {
@@ -28,7 +28,7 @@ impl GlobalSemaphore {
     }
 
     fn release(&self) {
-        let mut used = self.used.lock().expect("semaphore lock poisoned");
+        let mut used = self.used.lock().unwrap_or_else(|err| err.into_inner());
         *used = used.saturating_sub(1);
         self.cv.notify_one();
     }
@@ -62,7 +62,10 @@ impl TaskScheduler {
     }
 
     pub fn device_lock(&self, serial: &str) -> Arc<Mutex<()>> {
-        let mut guard = self.device_locks.lock().expect("device locks poisoned");
+        let mut guard = self
+            .device_locks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         guard
             .entry(serial.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))

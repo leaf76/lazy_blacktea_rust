@@ -384,6 +384,8 @@ fn run_adb_transfer_with_progress(
             }
             if start > 0 {
                 pending = pending[start..].to_string();
+            } else if pending.len() > 65_536 {
+                pending.clear();
             }
         }
     });
@@ -418,6 +420,8 @@ fn run_adb_transfer_with_progress(
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
                 return Err(AppError::system(
@@ -556,7 +560,8 @@ fn sanitize_ui_dump_error_excerpt(value: &str) -> String {
     let compact = value.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = compact.trim();
     let shortened = if trimmed.len() > 120 {
-        format!("{}…", &trimmed[..119])
+        let end = floor_char_boundary(trimmed, 119);
+        format!("{}…", &trimmed[..end])
     } else {
         trimmed.to_string()
     };
@@ -1330,7 +1335,7 @@ pub fn check_adb(
         version_output.push_str(stderr);
     }
 
-    let available = output.exit_code.unwrap_or_default() == 0;
+    let available = output.is_success();
     Ok(CommandResponse {
         trace_id,
         data: AdbInfo {
@@ -1753,7 +1758,7 @@ pub fn list_devices(
                     "adb host command timing"
                 );
             }
-            if output.exit_code.unwrap_or_default() != 0 {
+            if !output.is_success() {
                 return Err(AppError::dependency(
                     format!("adb devices failed: {}", output.stderr),
                     &trace_id,
@@ -1948,10 +1953,7 @@ pub fn adb_pair(
     let args = vec!["pair".to_string(), address.clone(), pairing_code.clone()];
     let output = run_command_with_timeout(&adb_program, &args, Duration::from_secs(10), &trace_id)?;
     let combined = format!("{}{}", output.stdout, output.stderr).to_lowercase();
-    if output.exit_code.unwrap_or_default() != 0
-        || combined.contains("failed")
-        || combined.contains("unable")
-    {
+    if !output.is_success() || combined.contains("failed") || combined.contains("unable") {
         let detail = if output.stderr.trim().is_empty() {
             output.stdout.trim()
         } else {
@@ -1985,10 +1987,7 @@ pub fn adb_connect(
     let args = vec!["connect".to_string(), address.clone()];
     let output = run_command_with_timeout(&adb_program, &args, Duration::from_secs(10), &trace_id)?;
     let combined = format!("{}{}", output.stdout, output.stderr).to_lowercase();
-    if output.exit_code.unwrap_or_default() != 0
-        || combined.contains("failed")
-        || combined.contains("unable")
-    {
+    if !output.is_success() || combined.contains("failed") || combined.contains("unable") {
         let detail = if output.stderr.trim().is_empty() {
             output.stdout.trim()
         } else {
@@ -3557,7 +3556,7 @@ fn pull_screen_record_file(
         local_path.to_string_lossy().to_string(),
     ];
     let output = run_adb(adb_program, &args, trace_id)?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             format!("Pull failed: {}", output.stderr),
             trace_id,
@@ -4665,12 +4664,35 @@ pub fn launch_scrcpy(
                             exit_code: Some(1),
                         }),
                     },
-                    Ok(None) => results.push(CommandResult {
-                        serial,
-                        stdout: "scrcpy launched".to_string(),
-                        stderr: String::new(),
-                        exit_code: Some(0),
-                    }),
+                    Ok(None) => {
+                        let stdout_pipe = child.stdout.take();
+                        let stderr_pipe = child.stderr.take();
+                        std::thread::spawn(move || {
+                            let stdout_drainer = stdout_pipe.map(|mut pipe| {
+                                std::thread::spawn(move || {
+                                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                                })
+                            });
+                            let stderr_drainer = stderr_pipe.map(|mut pipe| {
+                                std::thread::spawn(move || {
+                                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                                })
+                            });
+                            let _ = child.wait();
+                            if let Some(handle) = stdout_drainer {
+                                let _ = handle.join();
+                            }
+                            if let Some(handle) = stderr_drainer {
+                                let _ = handle.join();
+                            }
+                        });
+                        results.push(CommandResult {
+                            serial,
+                            stdout: "scrcpy launched".to_string(),
+                            stderr: String::new(),
+                            exit_code: Some(0),
+                        });
+                    }
                     Err(err) => results.push(CommandResult {
                         serial,
                         stdout: String::new(),

@@ -563,7 +563,7 @@ export const buildDeviceInfoCopyItems = (device: DeviceInfo): DeviceInfoCopyItem
     { id: "serial_number", label: "Serial Number", value: formatDeviceValue(detail?.serial_number) },
     { id: "android", label: "Android", value: formatDeviceValue(detail?.android_version) },
     { id: "os", label: "OS", value: formatDeviceValue(detail?.os_version ?? detail?.android_version) },
-    { id: "product_type", label: "Product Type", value: formatDeviceValue(detail?.product_type) },
+    { id: "product_type", label: "Product Type", value: formatDeviceValue(detail?.product_type ?? device.summary.product) },
     { id: "trust", label: "Trust", value: formatDeviceValue(detail?.trust_status) },
     { id: "api", label: "API", value: formatDeviceValue(detail?.api_level) },
     { id: "processor", label: "Processor", value: formatDeviceValue(detail?.processor) },

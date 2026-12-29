@@ -353,7 +353,7 @@ fn discover_libimobiledevice_devices(tools: &IosToolsInfo, trace_id: &str) -> Ve
         return Vec::new();
     }
     let output = match run_ios_command("idevice_id", &["-l"], trace_id) {
-        Ok(output) if output.exit_code.unwrap_or_default() == 0 => output,
+        Ok(output) if output.is_success() => output,
         Ok(output) => {
             warn!(
                 trace_id = %trace_id,
@@ -395,7 +395,7 @@ fn discover_libimobiledevice_devices(tools: &IosToolsInfo, trace_id: &str) -> Ve
             .map(|udid| {
                 scope.spawn(move || {
                     match run_ios_command("ideviceinfo", &["-u", &udid], trace_id) {
-                        Ok(info) if info.exit_code.unwrap_or_default() == 0 => {
+                        Ok(info) if info.is_success() => {
                             device_from_ideviceinfo(&udid, &info.stdout, tools)
                         }
                         Ok(info) => {
@@ -461,9 +461,7 @@ fn discover_devicectl_devices(tools: &IosToolsInfo, trace_id: &str) -> Vec<Devic
         "-".to_string(),
     ];
     match run_command_with_timeout("xcrun", &args, IOS_DISCOVERY_TIMEOUT, trace_id) {
-        Ok(output) if output.exit_code.unwrap_or_default() == 0 => {
-            parse_devicectl_json(&output.stdout, tools)
-        }
+        Ok(output) if output.is_success() => parse_devicectl_json(&output.stdout, tools),
         Ok(output) => {
             warn!(
                 trace_id = %trace_id,

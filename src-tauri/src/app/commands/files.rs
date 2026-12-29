@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use mime_guess::MimeGuess;
 use tauri::AppHandle;
+use tracing::warn;
 
 use crate::app::adb::parse::parse_ls_la;
 use crate::app::adb::paths::{
@@ -48,7 +49,7 @@ pub fn list_device_files(
     ];
     let mut output =
         run_command_with_timeout(&adb_program, &dir_args, Duration::from_secs(300), &trace_id)?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         let fallback_args = vec![
             "-s".to_string(),
             serial.clone(),
@@ -63,6 +64,27 @@ pub fn list_device_files(
             Duration::from_secs(300),
             &trace_id,
         )?;
+        if !output.is_success() {
+            let detail = if !output.stderr.trim().is_empty() {
+                output.stderr.trim()
+            } else if !output.stdout.trim().is_empty() {
+                output.stdout.trim()
+            } else {
+                "Failed to list device directory."
+            };
+            warn!(
+                trace_id = %trace_id,
+                serial = %serial,
+                path = %normalized,
+                exit_code = ?output.exit_code,
+                error = %detail,
+                "list_device_files failed"
+            );
+            return Err(AppError::dependency(
+                format!("Failed to list files: {detail}"),
+                &trace_id,
+            ));
+        }
     }
     let entries = parse_ls_la(&normalized, &output.stdout);
 
@@ -84,6 +106,9 @@ pub fn pull_device_file(
     ensure_non_empty(&serial, "serial", &trace_id)?;
     ensure_non_empty(&device_path, "device_path", &trace_id)?;
     ensure_non_empty(&output_dir, "output_dir", &trace_id)?;
+    if let Err(message) = validate_device_path(&device_path) {
+        return Err(AppError::validation(message, &trace_id));
+    }
 
     let adb_program = get_adb_program(&trace_id)?;
     fs::create_dir_all(&output_dir).map_err(|err| {
@@ -108,7 +133,7 @@ pub fn pull_device_file(
         &trace_id,
         app_progress,
     )?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         let combined = format!("{}\n{}", output.stdout, output.stderr).to_lowercase();
         if combined.contains("unknown option") && combined.contains("-p") {
             let fallback_args: Vec<String> = args
@@ -127,7 +152,7 @@ pub fn pull_device_file(
             )?;
         }
     }
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             format!("Pull failed: {}", output.stderr),
             &trace_id,
@@ -192,7 +217,7 @@ pub fn push_device_file(
             Duration::from_secs(10),
             &trace_id,
         )?;
-        if mkdir_output.exit_code.unwrap_or_default() != 0 {
+        if !mkdir_output.is_success() {
             return Err(AppError::dependency(
                 format!("Failed to create device directory: {}", mkdir_output.stderr),
                 &trace_id,
@@ -218,7 +243,7 @@ pub fn push_device_file(
         &trace_id,
         app_progress,
     )?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         let combined = format!("{}\n{}", output.stdout, output.stderr).to_lowercase();
         if combined.contains("unknown option") && combined.contains("-p") {
             let fallback_args: Vec<String> = args
@@ -237,7 +262,7 @@ pub fn push_device_file(
             )?;
         }
     }
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             format!("Push failed: {}", output.stderr),
             &trace_id,
@@ -274,7 +299,7 @@ pub fn mkdir_device_dir(
         quote_adb_shell_arg(&device_path),
     ];
     let output = run_command_with_timeout(&adb_program, &args, Duration::from_secs(10), &trace_id)?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             format!("mkdir failed: {}", output.stderr),
             &trace_id,
@@ -322,7 +347,7 @@ pub fn rename_device_path(
         quote_adb_shell_arg(&to_path),
     ];
     let output = run_command_with_timeout(&adb_program, &args, Duration::from_secs(10), &trace_id)?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             format!("rename failed: {}", output.stderr),
             &trace_id,
@@ -365,7 +390,7 @@ pub fn delete_device_path(
     args.push(quote_adb_shell_arg(&device_path));
 
     let output = run_command_with_timeout(&adb_program, &args, Duration::from_secs(10), &trace_id)?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             format!("delete failed: {}", output.stderr),
             &trace_id,
@@ -422,16 +447,25 @@ pub fn preview_local_file(
             let encoded = base64::engine::general_purpose::STANDARD.encode(&buffer);
             preview_data_url = Some(format!("data:{mime_type};base64,{encoded}"));
         }
-    } else if let Ok(text) = std::str::from_utf8(&buffer) {
-        if !contains_binary_control_chars(text) {
-            is_text = true;
-            let mut content = text.to_string();
-            if buffer.len() > MAX_TEXT_PREVIEW_BYTES {
-                let boundary = floor_char_boundary(&content, MAX_TEXT_PREVIEW_BYTES);
-                content.truncate(boundary);
-                content.push_str("\n… (truncated)");
+    } else {
+        let utf8_slice = match std::str::from_utf8(&buffer) {
+            Ok(text) => Some(text),
+            Err(err) if buffer.len() > MAX_TEXT_PREVIEW_BYTES && err.error_len().is_none() => {
+                std::str::from_utf8(&buffer[..err.valid_up_to()]).ok()
             }
-            preview_text = Some(content);
+            Err(_) => None,
+        };
+        if let Some(text) = utf8_slice {
+            if !contains_binary_control_chars(text) {
+                is_text = true;
+                let mut content = text.to_string();
+                if buffer.len() > MAX_TEXT_PREVIEW_BYTES {
+                    let boundary = floor_char_boundary(&content, MAX_TEXT_PREVIEW_BYTES);
+                    content.truncate(boundary);
+                    content.push_str("\n… (truncated)");
+                }
+                preview_text = Some(content);
+            }
         }
     }
 

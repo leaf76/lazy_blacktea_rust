@@ -284,7 +284,7 @@ pub fn smoke_start_perf_monitor(
                     }
                 };
 
-                if output.exit_code.unwrap_or_default() != 0 {
+                if !output.is_success() {
                     emitter(PerfEvent {
                         serial: serial_spawn.clone(),
                         snapshot: None,
@@ -549,7 +549,7 @@ pub fn start_perf_monitor(
 
                 match output {
                     Some(Ok(output)) => {
-                        if output.exit_code.unwrap_or_default() == 0 {
+                        if output.is_success() {
                             if let Some(period_ns) = parse_surfaceflinger_latency_ns(&output.stdout)
                             {
                                 display_refresh_hz_x100 = compute_refresh_hz_x100(period_ns);
@@ -637,7 +637,7 @@ pub fn start_perf_monitor(
                     }
                 };
 
-                if output.exit_code.unwrap_or_default() != 0 {
+                if !output.is_success() {
                     warn!(
                         trace_id = %trace_spawn,
                         exit_code = ?output.exit_code,
@@ -797,7 +797,7 @@ pub fn start_perf_monitor(
 
                     match output {
                         Some(Ok(output)) => {
-                            if output.exit_code.unwrap_or_default() == 0 {
+                            if output.is_success() {
                                 match parse_battery_totals(&output.stdout) {
                                     Ok(value) => {
                                         battery_last = value;
@@ -859,7 +859,7 @@ pub fn start_perf_monitor(
 
                     match output {
                         Some(Ok(output)) => {
-                            if output.exit_code.unwrap_or_default() == 0 {
+                            if output.is_success() {
                                 let digits = output.stdout.trim();
                                 if let Ok(total) = digits.parse::<u64>() {
                                     let now = Instant::now();
@@ -1011,7 +1011,7 @@ pub fn start_net_profiler(
 
                     match output {
                         Some(Ok(output)) => {
-                            if output.exit_code.unwrap_or_default() == 0 {
+                            if output.is_success() {
                                 packages_by_uid = parse_cmd_package_list_u(&output.stdout);
                             } else {
                                 warn!(
@@ -1119,7 +1119,7 @@ pub fn start_net_profiler(
                                     }
                                 };
 
-                                if output.exit_code.unwrap_or_default() != 0 {
+                                if !output.is_success() {
                                     let stderr_lower = output.stderr.to_lowercase();
                                     let stdout_lower = output.stdout.to_lowercase();
                                     let is_unsupported = stderr_lower.contains("no such file")
@@ -1209,7 +1209,7 @@ pub fn start_net_profiler(
                                     }
                                 };
 
-                                if output.exit_code.unwrap_or_default() != 0 {
+                                if !output.is_success() {
                                     let stderr_lower = output.stderr.to_lowercase();
                                     let stdout_lower = output.stdout.to_lowercase();
                                     let is_unsupported = stderr_lower

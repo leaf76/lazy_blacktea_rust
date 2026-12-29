@@ -1,3 +1,4 @@
+import { recordExternalAppError } from "./errorRecords";
 import { isTauriRuntime } from "./tauriEnv";
 
 export type DesktopNotificationPermissionState = "unknown" | "granted" | "not_granted";
@@ -21,7 +22,8 @@ export const getDesktopNotificationPermission = async (): Promise<DesktopNotific
     const { isPermissionGranted } = await import("@tauri-apps/plugin-notification");
     const granted = await isPermissionGranted();
     return granted ? "granted" : "not_granted";
-  } catch {
+  } catch (error) {
+    console.warn("Failed to query desktop notification permission.", error);
     return "unknown";
   }
 };
@@ -35,7 +37,12 @@ export const requestDesktopNotificationPermission = async (): Promise<DesktopNot
     const { requestPermission } = await import("@tauri-apps/plugin-notification");
     const result = await requestPermission();
     return result === "granted" ? "granted" : "not_granted";
-  } catch {
+  } catch (error) {
+    recordExternalAppError({
+      title: "Request Notification Permission",
+      source: "notifications.request_permission",
+      error,
+    });
     return "unknown";
   }
 };
@@ -55,7 +62,12 @@ export const sendDesktopNotification = async (params: {
     const { sendNotification } = await import("@tauri-apps/plugin-notification");
     sendNotification({ title: params.title, body: params.body });
     return true;
-  } catch {
+  } catch (error) {
+    recordExternalAppError({
+      title: "Send Desktop Notification",
+      source: "notifications.send",
+      error,
+    });
     return false;
   }
 };

@@ -26,6 +26,8 @@ struct DiagnosticsManifest {
     arch: &'static str,
     timestamp_utc: String,
     trace_id: String,
+    adb_program: String,
+    config_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -49,6 +51,7 @@ struct LogsDiagnosticsPayload {
     log_dir: String,
     active_log_path: String,
     app_log_included: bool,
+    app_log_truncated: bool,
     app_log_bytes: usize,
     app_log_error: Option<String>,
     frontend_error_count: usize,
@@ -95,7 +98,7 @@ fn sanitize_frontend_errors(records: Option<Vec<FrontendErrorRecord>>) -> Vec<Fr
         .take(MAX_DIAGNOSTICS_FRONTEND_ERRORS)
         .map(|record| FrontendErrorRecord {
             id: sanitize_log_field(&record.id, 120),
-            title: sanitize_log_field(&record.title, 160),
+            title: redact_sensitive_text(&sanitize_log_field(&record.title, 160)),
             source: sanitize_log_field(&record.source, 120),
             message: redact_sensitive_text(&sanitize_log_field(&record.message, 1200)),
             code: record
@@ -116,7 +119,7 @@ fn sanitize_frontend_errors(records: Option<Vec<FrontendErrorRecord>>) -> Vec<Fr
             route: record
                 .route
                 .as_deref()
-                .map(|value| sanitize_log_field(value, 240))
+                .map(|value| redact_sensitive_text(&sanitize_log_field(value, 240)))
                 .filter(|value| !value.is_empty()),
             created_at: record.created_at,
         })
@@ -129,11 +132,11 @@ pub fn export_diagnostics_bundle(
     frontend_errors: Option<Vec<FrontendErrorRecord>>,
     trace_id: &str,
 ) -> Result<PathBuf, AppError> {
-    let config = match load_config(trace_id) {
-        Ok(config) => Some(config),
+    let (config, config_error) = match load_config(trace_id) {
+        Ok(config) => (Some(config), None),
         Err(err) => {
             warn!(trace_id = %trace_id, error = %err, "Failed to load config for diagnostics");
-            None
+            (None, Some(err.to_string()))
         }
     };
 
@@ -146,7 +149,8 @@ pub fn export_diagnostics_bundle(
     let safe_trace = sanitize_filename_component(trace_id);
     let trace_short = safe_trace.chars().take(8).collect::<String>();
     let filename = format!("diagnostics_{}_{}.zip", timestamp, trace_short);
-    let bundle_path = PathBuf::from(&resolved_dir).join(filename);
+    let bundle_path = PathBuf::from(&resolved_dir).join(&filename);
+    let temp_bundle_path = PathBuf::from(&resolved_dir).join(format!(".{filename}.tmp"));
 
     let manifest = DiagnosticsManifest {
         app_version: env!("CARGO_PKG_VERSION"),
@@ -154,11 +158,18 @@ pub fn export_diagnostics_bundle(
         arch: std::env::consts::ARCH,
         timestamp_utc: Utc::now().to_rfc3339(),
         trace_id: trace_id.to_string(),
+        adb_program: adb_program.to_string(),
+        config_error,
     };
 
     let command_history = config
         .as_ref()
-        .map(|cfg| cfg.command_history.clone())
+        .map(|cfg| {
+            cfg.command_history
+                .iter()
+                .map(|entry| redact_sensitive_text(entry))
+                .collect()
+        })
         .unwrap_or_default();
 
     let mut devices_payload = DevicesPayload {
@@ -202,7 +213,7 @@ pub fn export_diagnostics_bundle(
     }
 
     let sanitized_frontend_errors = sanitize_frontend_errors(frontend_errors);
-    let (app_log_content, app_log_error) =
+    let (recent_logs, app_log_error) =
         match read_recent_app_logs(DEFAULT_DIAGNOSTICS_LOG_TAIL_BYTES) {
             Ok(content) => (content, None),
             Err(err) => {
@@ -214,8 +225,9 @@ pub fn export_diagnostics_bundle(
     let logs_payload = LogsDiagnosticsPayload {
         log_dir: resolve_log_dir().to_string_lossy().to_string(),
         active_log_path: active_log_path().to_string_lossy().to_string(),
-        app_log_included: app_log_content.is_some(),
-        app_log_bytes: app_log_content.as_ref().map(|s| s.len()).unwrap_or(0),
+        app_log_included: recent_logs.is_some(),
+        app_log_truncated: recent_logs.as_ref().map(|r| r.truncated).unwrap_or(false),
+        app_log_bytes: recent_logs.as_ref().map(|r| r.content.len()).unwrap_or(0),
         app_log_error,
         frontend_error_count: sanitized_frontend_errors.len(),
     };
@@ -247,28 +259,48 @@ pub fn export_diagnostics_bundle(
             )
         })?;
 
-    let file = fs::File::create(&bundle_path)
-        .map_err(|err| AppError::system(format!("Failed to create bundle: {err}"), trace_id))?;
-    let mut zip = zip::ZipWriter::new(file);
-    zip.start_file("diagnostics.json", FileOptions::<()>::default())
-        .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
-    zip.write_all(&json)
-        .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
-
-    zip.start_file("frontend_errors.json", FileOptions::<()>::default())
-        .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
-    zip.write_all(&frontend_errors_json)
-        .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
-
-    if let Some(app_log) = app_log_content {
-        zip.start_file("app.log", FileOptions::<()>::default())
+    let write_res: Result<(), AppError> = (|| {
+        let file = fs::File::create(&temp_bundle_path)
+            .map_err(|err| AppError::system(format!("Failed to create bundle: {err}"), trace_id))?;
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("diagnostics.json", FileOptions::<()>::default())
             .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
-        zip.write_all(app_log.as_bytes())
+        zip.write_all(&json)
             .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
+
+        zip.start_file("frontend_errors.json", FileOptions::<()>::default())
+            .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
+        zip.write_all(&frontend_errors_json)
+            .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
+
+        if let Some(app_log) = recent_logs {
+            zip.start_file("app.log", FileOptions::<()>::default())
+                .map_err(|err| {
+                    AppError::system(format!("Failed to write bundle: {err}"), trace_id)
+                })?;
+            zip.write_all(app_log.content.as_bytes()).map_err(|err| {
+                AppError::system(format!("Failed to write bundle: {err}"), trace_id)
+            })?;
+        }
+
+        zip.finish().map_err(|err| {
+            AppError::system(format!("Failed to finalize bundle: {err}"), trace_id)
+        })?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp_bundle_path);
+        return Err(err);
     }
 
-    zip.finish()
-        .map_err(|err| AppError::system(format!("Failed to finalize bundle: {err}"), trace_id))?;
+    if let Err(err) = fs::rename(&temp_bundle_path, &bundle_path) {
+        let _ = fs::remove_file(&temp_bundle_path);
+        return Err(AppError::system(
+            format!("Failed to finalize bundle file: {err}"),
+            trace_id,
+        ));
+    }
 
     Ok(bundle_path)
 }
@@ -301,7 +333,7 @@ mod tests {
             &config_path,
             serde_json::json!({
                 "output_path": out_dir.to_string_lossy().to_string(),
-                "command_history": ["echo 1", "echo 2"]
+                "command_history": ["echo 1", "curl -H 'Authorization: Bearer secret_hist_99'"]
             })
             .to_string(),
         )
@@ -315,7 +347,7 @@ mod tests {
             code: Some("ERR_SYSTEM".to_string()),
             trace_id: Some("trace-copy".to_string()),
             serial: Some("4C291FDCG0007C".to_string()),
-            route: Some("/devices".to_string()),
+            route: Some("/devices?access_token=topsecret".to_string()),
             created_at: 1_700_000_000_000,
         }];
 
@@ -338,9 +370,12 @@ mod tests {
             .expect("read");
         assert!(content.contains("\"command_history\""));
         assert!(content.contains("echo 1"));
+        assert!(content.contains("Bearer [REDACTED]"));
+        assert!(!content.contains("secret_hist_99"));
         assert!(content.contains("\"trace_id\""));
         assert!(content.contains("\"ios\""));
         assert!(content.contains("\"app_log_included\": true"));
+        assert!(content.contains("\"app_log_truncated\": false"));
         assert!(content.contains("\"frontend_error_count\": 1"));
 
         let mut frontend_json = String::new();
@@ -351,6 +386,7 @@ mod tests {
             .expect("read frontend_errors");
         assert!(frontend_json.contains("Copy Device Info"));
         assert!(frontend_json.contains("devices.copy_info"));
+        assert!(!frontend_json.contains("topsecret"));
 
         let mut app_log = String::new();
         archive

@@ -55,9 +55,38 @@ const clampString = (value: string, maxLen: number) => {
   return `${value.slice(0, Math.max(0, maxLen - 1))}…`;
 };
 
-const normalizeOptionalString = (value: string | null | undefined) => {
-  const trimmed = (value ?? "").trim();
+const normalizeOptionalString = (value: unknown) => {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
   return trimmed || null;
+};
+
+const normalizeTimestamp = (value: unknown, fallback = Date.now()) => {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.trunc(value);
+  }
+  return Math.trunc(fallback);
+};
+
+const createFallbackUuid = () => {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `err-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+};
+
+const recordedErrorObjects = new WeakSet<object>();
+
+export const markErrorAlreadyRecorded = (error: unknown) => {
+  if (error && typeof error === "object") {
+    recordedErrorObjects.add(error);
+  }
+};
+
+export const isErrorAlreadyRecorded = (error: unknown): boolean => {
+  return Boolean(error && typeof error === "object" && recordedErrorObjects.has(error));
 };
 
 const resolveRoute = () => {
@@ -119,15 +148,15 @@ export const createErrorRecord = (
     1200,
   );
   return {
-    id: options.id ?? crypto.randomUUID(),
+    id: options.id ?? createFallbackUuid(),
     title,
     source,
     message,
     code: normalizeOptionalString(input.code) ?? structured?.code ?? null,
-    trace_id: normalizeOptionalString(input.trace_id) ?? structured?.trace_id ?? null,
+    trace_id: normalizeOptionalString(input.trace_id) ?? structured?.trace_id ?? createFallbackUuid(),
     serial: normalizeOptionalString(input.serial),
     route: normalizeOptionalString(input.route) ?? resolveRoute(),
-    created_at: options.created_at ?? Date.now(),
+    created_at: normalizeTimestamp(options.created_at),
   };
 };
 
@@ -165,7 +194,7 @@ export const sanitizeErrorStateForStorage = (state: ErrorState): StoredErrorStat
     trace_id: item.trace_id ? clampString(item.trace_id, 120) : null,
     serial: item.serial ? clampString(item.serial, 120) : null,
     route: item.route ? clampString(item.route, 240) : null,
-    created_at: item.created_at,
+    created_at: normalizeTimestamp(item.created_at),
   }));
   return { items, max_items: maxItems };
 };
@@ -217,7 +246,7 @@ export const inflateStoredErrorState = (
     trace_id: normalizeOptionalString(item.trace_id),
     serial: normalizeOptionalString(item.serial),
     route: normalizeOptionalString(item.route),
-    created_at: item.created_at,
+    created_at: normalizeTimestamp(item.created_at),
   }));
   return { items, max_items: maxItems };
 };
@@ -280,7 +309,24 @@ export const readStoredErrorRecords = (limit = ERROR_RECORDS_MAX_ITEMS): ErrorRe
   }
 };
 
+export const clearStoredErrorRecords = () => {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    window.localStorage.setItem(
+      ERROR_RECORDS_STORAGE_KEY,
+      JSON.stringify(sanitizeErrorStateForStorage(createInitialErrorState())),
+    );
+  } catch (error) {
+    console.warn("Failed to clear stored error records.", error);
+  }
+};
+
 export const recordExternalAppError = (input: ErrorRecordInput): ErrorRecord => {
+  if (input.error !== undefined) {
+    markErrorAlreadyRecorded(input.error);
+  }
   const record = createErrorRecord(input);
   appendErrorRecordToStorage(record);
   emitRecordedErrorEvent(record);

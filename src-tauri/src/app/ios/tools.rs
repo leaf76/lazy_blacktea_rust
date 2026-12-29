@@ -67,7 +67,7 @@ fn probe_command(command_path: &str, args: &[&str], trace_id: &str) -> IosToolSt
     }
     let args = args.iter().map(|item| item.to_string()).collect::<Vec<_>>();
     match run_command_with_timeout(command_path, &args, IOS_TOOL_TIMEOUT, trace_id) {
-        Ok(output) if output.exit_code.unwrap_or_default() == 0 => IosToolStatus {
+        Ok(output) if output.is_success() => IosToolStatus {
             available: true,
             command_path: command_path.to_string(),
             version_output: output.stdout.trim().to_string(),
@@ -100,7 +100,7 @@ fn probe_devicectl(trace_id: &str) -> IosToolStatus {
     }
     let args = vec!["--find".to_string(), "devicectl".to_string()];
     match run_command_with_timeout("xcrun", &args, IOS_TOOL_TIMEOUT, trace_id) {
-        Ok(output) if output.exit_code.unwrap_or_default() == 0 => {
+        Ok(output) if output.is_success() => {
             let path = output.stdout.trim();
             IosToolStatus {
                 available: true,

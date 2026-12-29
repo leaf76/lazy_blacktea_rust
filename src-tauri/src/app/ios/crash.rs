@@ -40,7 +40,7 @@ pub fn export_crash_reports(
         IOS_CRASH_EXPORT_TIMEOUT,
         trace_id,
     )?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             humanize_ios_tool_error(&format!(
                 "iOS crash report export failed: {}",

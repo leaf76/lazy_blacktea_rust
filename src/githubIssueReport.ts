@@ -32,6 +32,8 @@ const MAX_TITLE_LEN = 96;
 const MAX_ACTUAL_LEN = 1200;
 const MAX_LOGS_LEN = 4000;
 const MAX_MESSAGE_LEN = 1200;
+const MAX_ADB_VERSION_LEN = 200;
+const MAX_ISSUE_URL_LEN = 7500;
 
 const toSingleLine = (value: string) => value.replace(/\s+/g, " ").trim();
 
@@ -66,7 +68,7 @@ export const buildIssuePrefillPayload = (
   const traceId = normalizeField(input.traceId);
   const taskKind = normalizeField(input.taskKind);
   const errorCode = normalizeField(input.code);
-  const adbVersion = normalizeField(input.adbVersion);
+  const adbVersion = clampText(normalizeField(input.adbVersion), MAX_ADB_VERSION_LEN);
   const appVersion = normalizeField(input.appVersion);
   const outputPath = normalizeField(input.outputPath);
   const errorMessage = normalizeField(input.message, "Unknown error");
@@ -125,16 +127,26 @@ export const buildIssuePrefillPayload = (
 
 export const buildGithubBugIssueUrl = (input: GithubIssuePrefillInput): string => {
   const payload = buildIssuePrefillPayload(input);
-  const query = new URLSearchParams({
-    template: ISSUE_TEMPLATE,
-    title: payload.title,
-    app_version: payload.app_version,
-    os: payload.os,
-    adb_version: payload.adb_version,
-    steps: payload.steps,
-    expected: payload.expected,
-    actual: payload.actual,
-    logs: payload.logs,
-  });
-  return `${ISSUE_BASE_URL}?${query.toString()}`;
+  const buildUrl = (logsValue: string) => {
+    const query = new URLSearchParams({
+      template: ISSUE_TEMPLATE,
+      title: payload.title,
+      app_version: payload.app_version,
+      os: payload.os,
+      adb_version: payload.adb_version,
+      steps: payload.steps,
+      expected: payload.expected,
+      actual: payload.actual,
+      logs: logsValue,
+    });
+    return `${ISSUE_BASE_URL}?${query.toString()}`;
+  };
+
+  let logsValue = payload.logs;
+  let url = buildUrl(logsValue);
+  while (url.length > MAX_ISSUE_URL_LEN && logsValue.length > 200) {
+    logsValue = clampText(logsValue, Math.max(200, Math.floor(logsValue.length * 0.7)));
+    url = buildUrl(logsValue);
+  }
+  return url;
 };

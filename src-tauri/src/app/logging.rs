@@ -1,9 +1,9 @@
 use crate::app::adb::paths::floor_char_boundary;
 use regex::Regex;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use tracing::{error, warn};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -26,6 +26,12 @@ pub struct SanitizedFrontendError {
     pub level: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentAppLogs {
+    pub content: String,
+    pub truncated: bool,
+}
+
 pub fn resolve_log_dir() -> PathBuf {
     if let Some(override_dir) = std::env::var_os("LAZY_BLACKTEA_LOG_DIR") {
         let trimmed = override_dir.to_string_lossy().trim().to_string();
@@ -43,6 +49,15 @@ pub fn active_log_path() -> PathBuf {
     resolve_log_dir().join(APP_LOG_FILENAME)
 }
 
+#[cfg(unix)]
+fn restrict_unix_permissions(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn restrict_unix_permissions(_path: &Path, _mode: u32) {}
+
 #[derive(Debug)]
 struct RotatingFileState {
     dir: PathBuf,
@@ -54,12 +69,14 @@ struct RotatingFileState {
 impl RotatingFileState {
     fn new(dir: PathBuf, max_bytes: u64) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
+        restrict_unix_permissions(&dir, 0o700);
         let active_path = dir.join(APP_LOG_FILENAME);
         let current_size = fs::metadata(&active_path).map(|m| m.len()).unwrap_or(0);
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&active_path)?;
+        restrict_unix_permissions(&active_path, 0o600);
         Ok(Self {
             dir,
             max_bytes: max_bytes.max(1024),
@@ -77,16 +94,34 @@ impl RotatingFileState {
             let active_path = self.dir.join(APP_LOG_FILENAME);
             let backup_path = self.dir.join(APP_LOG_BACKUP_FILENAME);
             if backup_path.exists() {
-                let _ = fs::remove_file(&backup_path);
+                if let Err(err) = fs::remove_file(&backup_path) {
+                    // On Windows, a concurrent reader/AV scan may hold backup_path; reopen active
+                    // file instead of failing permanently.
+                    let reopened = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&active_path)?;
+                    self.file = Some(reopened);
+                    return Err(err);
+                }
             }
             if active_path.exists() {
-                fs::rename(&active_path, &backup_path)?;
+                if let Err(err) = fs::rename(&active_path, &backup_path) {
+                    let reopened = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&active_path)?;
+                    self.file = Some(reopened);
+                    return Err(err);
+                }
+                restrict_unix_permissions(&backup_path, 0o600);
             }
             let file = OpenOptions::new()
                 .create(true)
                 .truncate(true)
                 .write(true)
                 .open(&active_path)?;
+            restrict_unix_permissions(&active_path, 0o600);
             self.file = Some(file);
             self.current_size = 0;
         }
@@ -94,7 +129,9 @@ impl RotatingFileState {
     }
 
     fn write_bytes(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.rotate_if_needed(buf.len() as u64)?;
+        if let Err(_err) = self.rotate_if_needed(buf.len() as u64) {
+            // Fall through to append to active file so log lines are still recorded.
+        }
         if self.file.is_none() {
             let active_path = self.dir.join(APP_LOG_FILENAME);
             self.file = Some(
@@ -105,12 +142,10 @@ impl RotatingFileState {
             );
         }
         if let Some(file) = self.file.as_mut() {
-            let written = file.write(buf)?;
-            self.current_size = self.current_size.saturating_add(written as u64);
-            Ok(written)
-        } else {
-            Ok(buf.len())
+            file.write_all(buf)?;
+            self.current_size = self.current_size.saturating_add(buf.len() as u64);
         }
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -158,14 +193,52 @@ impl<'a> MakeWriter<'a> for RotatingFileMakeWriter {
     }
 }
 
+fn install_panic_hook() {
+    static PANIC_HOOK_ONCE: Once = Once::new();
+    PANIC_HOOK_ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "unknown".to_string());
+            let payload = if let Some(msg) = info.payload().downcast_ref::<&str>() {
+                (*msg).to_string()
+            } else if let Some(msg) = info.payload().downcast_ref::<String>() {
+                msg.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            error!(
+                thread = %thread_name,
+                location = %location,
+                panic_message = %redact_sensitive_text(&sanitize_log_field(&payload, 1200)),
+                "Unhandled Rust panic captured"
+            );
+            previous(info);
+        }));
+    });
+}
+
 pub fn init_logging() {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let log_dir = resolve_log_dir();
-    let file_writer = RotatingFileState::new(log_dir.clone(), MAX_LOG_FILE_BYTES)
-        .ok()
-        .map(|state| RotatingFileMakeWriter {
+    let file_writer = match RotatingFileState::new(log_dir.clone(), MAX_LOG_FILE_BYTES) {
+        Ok(state) => Some(RotatingFileMakeWriter {
             state: Arc::new(Mutex::new(state)),
-        });
+        }),
+        Err(err) => {
+            eprintln!(
+                "Warning: failed to initialize rotating log file in {}: {err}",
+                log_dir.display()
+            );
+            None
+        }
+    };
 
     if let Some(writer) = file_writer {
         if cfg!(debug_assertions) {
@@ -205,19 +278,25 @@ pub fn init_logging() {
             .with_target(false)
             .try_init();
     }
+
+    install_panic_hook();
 }
 
 pub fn sanitize_log_field(value: &str, max_bytes: usize) -> String {
-    let cleaned: String = value
-        .chars()
-        .map(|ch| {
-            if ch.is_control() && ch != '\t' {
-                ' '
-            } else {
-                ch
-            }
-        })
-        .collect();
+    // Bound iteration so huge untrusted inputs cannot cause unbounded allocation before truncation.
+    let mut cleaned = String::with_capacity(value.len().min(max_bytes + 16));
+    let cap = max_bytes.saturating_add(64);
+    for ch in value.chars() {
+        let mapped = if ch.is_control() && ch != '\t' {
+            ' '
+        } else {
+            ch
+        };
+        if cleaned.len() + mapped.len_utf8() > cap {
+            break;
+        }
+        cleaned.push(mapped);
+    }
     let trimmed = cleaned.trim();
     if trimmed.len() <= max_bytes {
         return trimmed.to_string();
@@ -246,9 +325,11 @@ pub fn sanitize_frontend_error(
     route: Option<&str>,
     level: Option<&str>,
 ) -> SanitizedFrontendError {
-    let normalized_title = sanitize_log_field(title, 160);
+    let normalized_title = redact_sensitive_text(&sanitize_log_field(title, 160));
     let normalized_source = sanitize_log_field(source, 120);
     let normalized_message = redact_sensitive_text(&sanitize_log_field(message, 1200));
+    let normalized_route =
+        sanitize_optional_field(route, 240).map(|value| redact_sensitive_text(&value));
     let normalized_level = match level.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("warn") | Some("warning") => "warn".to_string(),
         _ => "error".to_string(),
@@ -272,7 +353,7 @@ pub fn sanitize_frontend_error(
         },
         code: sanitize_optional_field(code, 80),
         serial: sanitize_optional_field(serial, 120),
-        route: sanitize_optional_field(route, 240),
+        route: normalized_route,
         level: normalized_level,
     }
 }
@@ -305,55 +386,96 @@ pub fn emit_frontend_error_log(entry: &SanitizedFrontendError, trace_id: &str) {
 
 pub fn redact_sensitive_text(input: &str) -> String {
     static BEARER_RE: OnceLock<Regex> = OnceLock::new();
+    static JSON_SECRET_RE: OnceLock<Regex> = OnceLock::new();
     static KV_SECRET_RE: OnceLock<Regex> = OnceLock::new();
 
     let bearer_re = BEARER_RE.get_or_init(|| {
         Regex::new(r"(?i)\b((?:Bearer|Basic)\s+)[A-Za-z0-9._\-~+/]+=*").expect("regex")
     });
+    let json_re = JSON_SECRET_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)("[A-Za-z0-9_-]*(?:api[_-]?key|token|password|secret)"\s*:\s*")([^"]+)(")"#,
+        )
+        .expect("regex")
+    });
     let kv_re = KV_SECRET_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b((?:api[_-]?key|token|password|secret)\s*[:=]\s*)([^\s,;]+)")
-            .expect("regex")
+        Regex::new(
+            r#"(?i)\b([A-Za-z0-9_-]*(?:api[_-]?key|token|password|secret)\s*[:=]\s*['"]?)([^\s,;'"&}]+)"#,
+        )
+        .expect("regex")
     });
 
     let step1 = bearer_re.replace_all(input, "${1}[REDACTED]");
-    kv_re.replace_all(&step1, "${1}[REDACTED]").into_owned()
+    let step2 = json_re.replace_all(&step1, "${1}[REDACTED]${3}");
+    kv_re.replace_all(&step2, "${1}[REDACTED]").into_owned()
 }
 
-fn read_tail_from_dir(dir: &Path, max_bytes: usize) -> io::Result<Option<String>> {
+fn read_file_tail_bytes(path: &Path, max_bytes: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let max_u64 = max_bytes as u64;
+    if len <= max_u64 {
+        let mut buf = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut buf)?;
+        return Ok((buf, false));
+    }
+    file.seek(SeekFrom::End(-(max_u64 as i64)))?;
+    let mut buf = Vec::with_capacity(max_bytes);
+    file.take(max_u64).read_to_end(&mut buf)?;
+    Ok((buf, true))
+}
+
+fn read_tail_from_dir(dir: &Path, max_bytes: usize) -> io::Result<Option<RecentAppLogs>> {
     if max_bytes == 0 {
         return Ok(None);
     }
 
-    let mut combined = Vec::new();
-    for name in [APP_LOG_BACKUP_FILENAME, APP_LOG_FILENAME] {
-        let path = dir.join(name);
-        if path.exists() {
-            let bytes = fs::read(&path)?;
-            combined.extend_from_slice(&bytes);
+    let active_path = dir.join(APP_LOG_FILENAME);
+    let backup_path = dir.join(APP_LOG_BACKUP_FILENAME);
+
+    let (active_bytes, active_truncated) = if active_path.exists() {
+        read_file_tail_bytes(&active_path, max_bytes)?
+    } else {
+        (Vec::new(), false)
+    };
+
+    let mut truncated = active_truncated;
+    let combined = if active_bytes.len() < max_bytes && backup_path.exists() {
+        let remaining = max_bytes - active_bytes.len();
+        let (backup_bytes, backup_truncated) = read_file_tail_bytes(&backup_path, remaining)?;
+        truncated = truncated || backup_truncated;
+        let mut merged = Vec::with_capacity(backup_bytes.len() + active_bytes.len());
+        merged.extend_from_slice(&backup_bytes);
+        merged.extend_from_slice(&active_bytes);
+        merged
+    } else {
+        if backup_path.exists() && fs::metadata(&backup_path).map(|m| m.len()).unwrap_or(0) > 0 {
+            truncated = true;
         }
-    }
+        active_bytes
+    };
 
     if combined.is_empty() {
         return Ok(None);
     }
 
-    let slice = if combined.len() > max_bytes {
-        let start = combined.len() - max_bytes;
-        let tail = &combined[start..];
-        // Advance past any partial leading line so exported logs start cleanly on a line boundary.
-        match tail.iter().position(|b| *b == b'\n') {
-            Some(pos) if pos + 1 < tail.len() => &tail[pos + 1..],
-            _ => tail,
+    let slice = if truncated {
+        match combined.iter().position(|b| *b == b'\n') {
+            Some(pos) if pos + 1 < combined.len() => &combined[pos + 1..],
+            _ => &combined[..],
         }
     } else {
         &combined[..]
     };
 
     let text = String::from_utf8_lossy(slice);
-    Ok(Some(redact_sensitive_text(&text)))
+    Ok(Some(RecentAppLogs {
+        content: redact_sensitive_text(&text),
+        truncated,
+    }))
 }
 
-pub fn read_recent_app_logs(max_bytes: usize) -> Result<Option<String>, String> {
+pub fn read_recent_app_logs(max_bytes: usize) -> Result<Option<RecentAppLogs>, String> {
     let dir = resolve_log_dir();
     read_tail_from_dir(&dir, max_bytes).map_err(|err| format!("Failed to read app logs: {err}"))
 }
@@ -394,41 +516,49 @@ mod tests {
         .expect("write backup");
         fs::write(
             dir.path().join(APP_LOG_FILENAME),
-            "new-line-3 Authorization: Bearer secret123 token=abc999\nnew-line-4\n",
+            "new-line-3 Authorization: Bearer secret123 access_token=abc999 {\"client_secret\":\"xyz789\"}\nnew-line-4\n",
         )
         .expect("write active");
 
         let full = read_recent_app_logs(4096)
             .expect("read")
             .expect("some logs");
-        assert!(full.contains("old-line-1"));
-        assert!(full.contains("Bearer [REDACTED]"));
-        assert!(full.contains("token=[REDACTED]"));
-        assert!(!full.contains("secret123"));
-        assert!(!full.contains("abc999"));
+        assert!(!full.truncated);
+        assert!(full.content.contains("old-line-1"));
+        assert!(full.content.contains("Bearer [REDACTED]"));
+        assert!(full.content.contains("access_token=[REDACTED]"));
+        assert!(full.content.contains("\"client_secret\":\"[REDACTED]\""));
+        assert!(!full.content.contains("secret123"));
+        assert!(!full.content.contains("abc999"));
+        assert!(!full.content.contains("xyz789"));
 
         let bounded = read_recent_app_logs(32)
             .expect("bounded read")
             .expect("some tail");
-        assert!(bounded.len() <= 32);
-        assert!(bounded.contains("new-line-4"));
+        assert!(bounded.truncated);
+        assert!(bounded.content.len() <= 32);
+        assert!(bounded.content.contains("new-line-4"));
     }
 
     #[test]
     fn sanitize_frontend_error_clamps_and_strips_controls() {
         let entry = sanitize_frontend_error(
-            "Copy\nFailed\r\0",
+            "Copy\nFailed\r\0 token=abc",
             "clipboard.device_info",
             &format!("Bearer topsecret {}", "a".repeat(2000)),
             Some("ERR_SYSTEM"),
             Some("4C291FDCG0007C"),
-            Some("/devices"),
+            Some("/devices?refresh_token=supersecret"),
             Some("warn"),
         );
-        assert_eq!(entry.title, "Copy Failed");
+        assert!(!entry.title.contains("abc"));
+        assert!(entry.title.contains("token=[REDACTED]"));
         assert_eq!(entry.level, "warn");
         assert!(!entry.message.contains("topsecret"));
         assert!(entry.message.contains("Bearer [REDACTED]"));
         assert!(entry.message.len() <= 1220);
+        let route = entry.route.expect("route");
+        assert!(!route.contains("supersecret"));
+        assert!(route.contains("refresh_token=[REDACTED]"));
     }
 }

@@ -83,10 +83,13 @@ impl BluetoothParser {
             .to_string();
         if let Some(stripped) = cleaned.strip_suffix(" (No uuid)") {
             cleaned = stripped.trim().to_string();
-        } else if let Some(index) = cleaned.rfind(" (") {
-            let tail = &cleaned[index + 2..cleaned.len().saturating_sub(1)];
-            if tail.contains(',') {
-                cleaned = cleaned[..index].trim().to_string();
+        } else if cleaned.ends_with(')') {
+            if let Some(index) = cleaned.rfind(" (") {
+                let tail_start = index + 2;
+                let tail_end = cleaned.len() - 1;
+                if tail_start < tail_end && cleaned[tail_start..tail_end].contains(',') {
+                    cleaned = cleaned[..index].trim().to_string();
+                }
             }
         }
         while cleaned.ends_with(')') && cleaned.matches('(').count() < cleaned.matches(')').count()
@@ -680,6 +683,22 @@ mod tests {
         assert_eq!(
             snapshot.bonded_devices[1].name.as_deref(),
             Some("DESKTOP-0O7VKOM")
+        );
+    }
+
+    #[test]
+    fn clean_device_name_handles_malformed_parentheses_and_utf8_without_panicking() {
+        assert_eq!(
+            BluetoothParser::clean_device_name("Device ("),
+            Some("Device (".to_string())
+        );
+        assert_eq!(
+            BluetoothParser::clean_device_name("Device (測試"),
+            Some("Device (測試".to_string())
+        );
+        assert_eq!(
+            BluetoothParser::clean_device_name("Headset (Audio,Handsfree)"),
+            Some("Headset".to_string())
         );
     }
 }

@@ -363,7 +363,8 @@ export const BluetoothMonitorPage = ({
   const [rawOpen, setRawOpen] = useState(false);
   const [rawTab, setRawTab] = useState<"dumpsys" | "metrics">("dumpsys");
   const [rawSearch, setRawSearch] = useState("");
-  const [copyNotice, setCopyNotice] = useState<string | null>(null);
+  const [copyNotice, setCopyNotice] = useState<{ message: string; tone: "info" | "error" } | null>(null);
+  const copyNoticeTimerRef = useRef<number | null>(null);
   const [commandError, setCommandError] = useState<string | null>(null);
   const [bondSearch, setBondSearch] = useState("");
   const [bondShowAll, setBondShowAll] = useState(false);
@@ -471,9 +472,9 @@ export const BluetoothMonitorPage = ({
         eventFlushTimerRef.current = null;
       }
       incomingEventsRef.current = [];
-      void unlistenSnapshot.then((unlisten) => unlisten());
-      void unlistenState.then((unlisten) => unlisten());
-      void unlistenEvent.then((unlisten) => unlisten());
+      void unlistenSnapshot.then((unlisten) => unlisten()).catch(() => null);
+      void unlistenState.then((unlisten) => unlisten()).catch(() => null);
+      void unlistenEvent.then((unlisten) => unlisten()).catch(() => null);
     };
   }, [tauriAvailable]);
 
@@ -628,21 +629,44 @@ export const BluetoothMonitorPage = ({
     queuedEvents: timelineNewCount,
   });
 
-  const handleCopyText = useCallback(async (text: string, successMessage: string) => {
-    if (!text.trim()) {
-      setCopyNotice("Nothing to copy.");
-      return;
-    }
-    try {
-      await copyTextToClipboard(text, {
-        title: "Copy Bluetooth Data",
-        source: "bluetooth_monitor.copy",
-      });
-      setCopyNotice(successMessage);
-    } catch {
-      setCopyNotice("Copy failed. Check Task Center errors for details.");
-    }
+  useEffect(() => {
+    return () => {
+      if (copyNoticeTimerRef.current !== null) {
+        window.clearTimeout(copyNoticeTimerRef.current);
+      }
+    };
   }, []);
+
+  const showCopyNotice = useCallback((message: string, tone: "info" | "error") => {
+    setCopyNotice({ message, tone });
+    if (copyNoticeTimerRef.current !== null) {
+      window.clearTimeout(copyNoticeTimerRef.current);
+    }
+    copyNoticeTimerRef.current = window.setTimeout(() => {
+      setCopyNotice(null);
+      copyNoticeTimerRef.current = null;
+    }, 3000);
+  }, []);
+
+  const handleCopyText = useCallback(
+    async (text: string, successMessage: string) => {
+      if (!text.trim()) {
+        showCopyNotice("Nothing to copy.", "error");
+        return;
+      }
+      try {
+        await copyTextToClipboard(text, {
+          title: "Copy Bluetooth Data",
+          source: "bluetooth_monitor.copy",
+          serial: serialRef.current,
+        });
+        showCopyNotice(successMessage, "info");
+      } catch {
+        showCopyNotice("Copy failed. Check Task Center errors for details.", "error");
+      }
+    },
+    [showCopyNotice],
+  );
 
   // Stable identity so the memoized event rows are not invalidated on every parent render.
   const handleCopyEventRow = useCallback(
@@ -806,6 +830,15 @@ export const BluetoothMonitorPage = ({
         commandError={commandError}
         bluetoothOff={bluetoothOff}
       />
+
+      {copyNotice ? (
+        <div
+          className={`inline-alert ${copyNotice.tone === "error" ? "error" : "info"}`}
+          role={copyNotice.tone === "error" ? "alert" : "status"}
+        >
+          <span>{copyNotice.message}</span>
+        </div>
+      ) : null}
 
       <section className="panel bluetooth-monitor-hero">
         <div className="bluetooth-monitor-hero-main">
@@ -1242,7 +1275,6 @@ export const BluetoothMonitorPage = ({
               </button>
             </div>
           </div>
-          {copyNotice ? <p className="muted">{copyNotice}</p> : null}
           <div className="logcat-output bluetooth-monitor-raw-output">
             <div className="logcat-viewport">
               {filteredRawLines.length > 0 ? (

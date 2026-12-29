@@ -38,6 +38,7 @@ import type {
   UiHierarchyExportResult,
 } from "./types";
 import {
+  ERROR_RECORDS_MAX_ITEMS,
   readStoredErrorRecords,
   recordExternalAppError,
   setErrorRecordSink,
@@ -63,8 +64,17 @@ const COMMAND_ERROR_META: Record<string, { title: string; source: string }> = {
   check_adb: { title: "ADB Check", source: "adb.check" },
   check_ios_tools: { title: "iOS Tools Check", source: "ios.tools.check" },
   list_devices: { title: "Refresh Devices", source: "devices.list" },
+  start_device_tracking: { title: "Start Device Tracking", source: "devices.tracking.start" },
+  stop_device_tracking: { title: "Stop Device Tracking", source: "devices.tracking.stop" },
   adb_pair: { title: "Wireless Pair", source: "wireless.pair" },
   adb_connect: { title: "Wireless Connect", source: "wireless.connect" },
+  adb_server_control: { title: "ADB Server Control", source: "adb.server_control" },
+  adb_root_devices: { title: "ADB Root Devices", source: "adb.root" },
+  set_logcat_buffer_size: { title: "Set Logcat Buffer Size", source: "logcat.buffer_size" },
+  pull_device_dcim_batch: { title: "Pull Device DCIM", source: "files.pull_dcim" },
+  export_discovery_service_dump: { title: "Export Service Dump", source: "devices.service_dump" },
+  inspect_apk: { title: "Inspect APK", source: "apk.inspect" },
+  cancel_apk_install: { title: "Cancel APK Install", source: "apk.cancel" },
   run_shell: { title: "Run Shell Command", source: "shell.run" },
   start_terminal_session: { title: "Open Terminal Session", source: "terminal.start" },
   write_terminal_session: { title: "Write Terminal Session", source: "terminal.write" },
@@ -157,6 +167,20 @@ const resolveSerialFromArgs = (args?: InvokeArgs) => {
   return null;
 };
 
+const resolveTraceIdFromArgs = (args?: InvokeArgs) => {
+  if (!args || typeof args !== "object") {
+    return null;
+  }
+  const record = args as Record<string, unknown>;
+  if (typeof record.trace_id === "string" && record.trace_id.trim()) {
+    return record.trace_id.trim();
+  }
+  if (typeof record.traceId === "string" && record.traceId.trim()) {
+    return record.traceId.trim();
+  }
+  return null;
+};
+
 const tauriInvoke = <T>(command: string, args?: InvokeArgs, options: InvokeErrorOptions = {}) => {
   if (!isTauriRuntime()) {
     return Promise.reject(
@@ -173,6 +197,7 @@ const tauriInvoke = <T>(command: string, args?: InvokeArgs, options: InvokeError
         title: options.errorTitle ?? meta.title,
         source: options.errorSource ?? meta.source,
         error,
+        trace_id: resolveTraceIdFromArgs(args),
         serial: options.serial ?? resolveSerialFromArgs(args),
         route: options.route ?? resolveRoute(),
       });
@@ -241,12 +266,12 @@ export const logFrontendError = async (input: {
     await tauriInvoke<CommandResponse<boolean>>(
       "log_frontend_error",
       {
-        title: input.title,
-        source: input.source,
-        message: input.message,
-        code: input.code ?? null,
-        serial: input.serial ?? null,
-        route: input.route ?? null,
+        title: input.title.slice(0, 200),
+        source: input.source.slice(0, 140),
+        message: input.message.slice(0, 1500),
+        code: input.code ? input.code.slice(0, 96) : null,
+        serial: input.serial ? input.serial.slice(0, 140) : null,
+        route: input.route ? input.route.slice(0, 280) : null,
         level: input.level ?? "error",
         trace_id: traceId,
         traceId,
@@ -276,7 +301,7 @@ setErrorRecordSink((record) => {
 
 export const exportDiagnosticsBundle = async (outputDir?: string, frontendErrors?: ErrorRecord[]) => {
   const traceId = createTraceId();
-  const records = frontendErrors ?? readStoredErrorRecords();
+  const records = (frontendErrors ?? readStoredErrorRecords()).slice(0, ERROR_RECORDS_MAX_ITEMS);
   const payload: Record<string, unknown> = {
     trace_id: traceId,
     traceId,

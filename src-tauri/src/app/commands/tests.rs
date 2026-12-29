@@ -1897,3 +1897,33 @@ fn log_frontend_error_returns_trace_id_and_handles_empty_fields() {
     assert_eq!(response.trace_id, "trace-fe-log-1");
     assert!(response.data);
 }
+
+#[test]
+fn sanitize_ui_dump_error_excerpt_handles_multibyte_utf8() {
+    let input = format!("{}中文錯誤訊息", "e".repeat(118));
+    let excerpt = sanitize_ui_dump_error_excerpt(&input);
+    assert!(excerpt.ends_with('…'));
+    assert!(excerpt.starts_with(&"e".repeat(118)));
+}
+
+#[test]
+fn command_output_is_success_requires_explicit_zero_exit_code() {
+    let ok = crate::app::adb::runner::CommandOutput {
+        stdout: String::new(),
+        stderr: String::new(),
+        exit_code: Some(0),
+    };
+    let killed = crate::app::adb::runner::CommandOutput {
+        stdout: String::new(),
+        stderr: String::new(),
+        exit_code: None,
+    };
+    let failed = crate::app::adb::runner::CommandOutput {
+        stdout: String::new(),
+        stderr: String::new(),
+        exit_code: Some(1),
+    };
+    assert!(ok.is_success());
+    assert!(!killed.is_success());
+    assert!(!failed.is_success());
+}

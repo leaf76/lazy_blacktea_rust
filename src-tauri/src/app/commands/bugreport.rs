@@ -12,7 +12,7 @@ use tracing::warn;
 
 use crate::app::adb::bugreport::{parse_bugreportz_line, BugreportzPayload};
 use crate::app::adb::paths::sanitize_filename_component;
-use crate::app::adb::runner::{new_background_command, run_adb, run_command_with_timeout};
+use crate::app::adb::runner::{new_background_command, run_command_with_timeout};
 use crate::app::bugreport_extract;
 use crate::app::bugreport_logcat;
 use crate::app::error::AppError;
@@ -80,7 +80,7 @@ fn load_device_model_for_bugreport_filename(
     ];
     match run_command_with_timeout(adb_program, &args, Duration::from_secs(5), trace_id) {
         Ok(output) => {
-            if output.exit_code.unwrap_or_default() != 0 {
+            if !output.is_success() {
                 warn!(
                     trace_id = %trace_id,
                     serial = %serial,
@@ -143,6 +143,24 @@ pub fn generate_bugreport(
     let output_path = PathBuf::from(output_dir).join(filename);
 
     let (cancel_flag, child) = reserve_bugreport_handle(&serial, &state, &trace_id)?;
+    struct BugreportProcessGuard<'a> {
+        state: &'a AppState,
+        serial: String,
+    }
+    impl Drop for BugreportProcessGuard<'_> {
+        fn drop(&mut self) {
+            let mut guard = self
+                .state
+                .bugreport_processes
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            guard.remove(&self.serial);
+        }
+    }
+    let _bugreport_guard = BugreportProcessGuard {
+        state: &state,
+        serial: serial.clone(),
+    };
 
     let mut result = BugreportResult {
         serial: serial.clone(),
@@ -169,7 +187,7 @@ pub fn generate_bugreport(
             ];
             let pull =
                 run_command_with_timeout(&adb_program, &args, Duration::from_secs(300), &trace_id)?;
-            if pull.exit_code.unwrap_or_default() != 0 {
+            if !pull.is_success() {
                 result.error = Some(format!("Failed to pull bugreport: {}", pull.stderr));
             } else {
                 result.success = true;
@@ -200,8 +218,9 @@ pub fn generate_bugreport(
             "bugreport".to_string(),
             output_path.to_string_lossy().to_string(),
         ];
-        let output = run_adb(&adb_program, &args, &trace_id)?;
-        if output.exit_code.unwrap_or_default() != 0 {
+        let output =
+            run_command_with_timeout(&adb_program, &args, Duration::from_secs(300), &trace_id)?;
+        if !output.is_success() {
             result.error = Some(format!("Bugreport failed: {}", output.stderr));
         } else {
             result.success = true;
@@ -210,13 +229,7 @@ pub fn generate_bugreport(
         }
     }
 
-    {
-        let mut guard = state
-            .bugreport_processes
-            .lock()
-            .map_err(|_| AppError::system("Bugreport registry locked", &trace_id))?;
-        guard.remove(&serial);
-    }
+    drop(_bugreport_guard);
 
     let _ = app.emit(
         "bugreport-complete",
@@ -503,7 +516,7 @@ fn run_bugreport_streaming(
     let child = new_background_command(adb_program)
         .args(["-s", serial, "shell", "bugreportz", "-p"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|err| format!("Failed to start bugreportz: {err}"))?;
 
@@ -527,7 +540,26 @@ fn run_bugreport_streaming(
             .ok_or_else(|| "Failed to capture bugreport stdout".to_string())?
     };
 
-    let mut reader = BufReader::new(stdout);
+    let (line_tx, line_rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(64);
+    let reader_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line_tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = line_tx.send(Err(format!("Failed to read bugreport output: {err}")));
+                    break;
+                }
+            }
+        }
+    });
+
     let start = std::time::Instant::now();
     let timeout = Duration::from_secs(300);
     let mut remote_path = None;
@@ -536,32 +568,17 @@ fn run_bugreport_streaming(
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
             kill_bugreport_process(child_holder);
+            let _ = reader_handle.join();
             return Err("Cancelled by user".to_string());
         }
         if start.elapsed() > timeout {
             kill_bugreport_process(child_holder);
+            let _ = reader_handle.join();
             return Err("Streaming bugreport timed out".to_string());
         }
 
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                let finished = {
-                    let mut guard = child_holder
-                        .lock()
-                        .map_err(|_| "Bugreport registry locked".to_string())?;
-                    if let Some(child) = guard.as_mut() {
-                        child.try_wait().ok().flatten().is_some()
-                    } else {
-                        true
-                    }
-                };
-                if finished {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Ok(_) => {
+        match line_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(line)) => {
                 let payload = parse_bugreportz_line(&line);
                 match payload {
                     BugreportzPayload::Progress { percent } => {
@@ -581,14 +598,24 @@ fn run_bugreport_streaming(
                         remote_path = Some(path);
                     }
                     BugreportzPayload::Fail { reason } => {
+                        kill_bugreport_process(child_holder);
+                        let _ = reader_handle.join();
                         return Err(reason);
                     }
                     BugreportzPayload::Unknown { .. } => {}
                 }
             }
-            Err(err) => return Err(format!("Failed to read bugreport output: {err}")),
+            Ok(Err(err)) => {
+                kill_bugreport_process(child_holder);
+                let _ = reader_handle.join();
+                return Err(err);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+
+    let _ = reader_handle.join();
 
     if let Ok(mut guard) = child_holder.lock() {
         if let Some(child) = guard.as_mut() {

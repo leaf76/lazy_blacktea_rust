@@ -33,7 +33,7 @@ pub fn capture_screenshot(
     let args = vec!["-u".to_string(), serial, path_str.clone()];
     let output =
         run_command_with_timeout("idevicescreenshot", &args, IOS_SCREENSHOT_TIMEOUT, trace_id)?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             humanize_ios_tool_error(&format!("iOS screenshot failed: {}", output.stderr.trim())),
             trace_id,

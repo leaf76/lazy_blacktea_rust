@@ -1,4 +1,4 @@
-import { useMemo, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
 import { copyTextToClipboard } from "./clipboard";
 import type { UiNodeInfo } from "./ui_bounds";
 import { buildUiNodeSelectors } from "./uiInspectorSelectors";
@@ -104,12 +104,23 @@ const UiInspectorPage = ({
   uiXmlView,
 }: UiInspectorPageProps) => {
   const [copiedSelector, setCopiedSelector] = useState<string | null>(null);
+  const [selectorCopyError, setSelectorCopyError] = useState<string | null>(null);
+  const copiedSelectorTimerRef = useRef<number | null>(null);
   const selectedSelectors = useMemo(
     () => (uiSelectedNode ? buildUiNodeSelectors(uiSelectedNode) : null),
     [uiSelectedNode],
   );
 
+  useEffect(() => {
+    return () => {
+      if (copiedSelectorTimerRef.current !== null) {
+        window.clearTimeout(copiedSelectorTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleCopySelector = async (label: string, value: string) => {
+    setSelectorCopyError(null);
     try {
       await copyTextToClipboard(value, {
         title: "Copy UI Selector",
@@ -117,11 +128,16 @@ const UiInspectorPage = ({
         serial: activeSerial,
       });
       setCopiedSelector(label);
-      window.setTimeout(() => {
+      if (copiedSelectorTimerRef.current !== null) {
+        window.clearTimeout(copiedSelectorTimerRef.current);
+      }
+      copiedSelectorTimerRef.current = window.setTimeout(() => {
         setCopiedSelector((prev) => (prev === label ? null : prev));
+        copiedSelectorTimerRef.current = null;
       }, 1800);
     } catch {
       setCopiedSelector(null);
+      setSelectorCopyError("Copy failed. Check Task Center errors for details.");
     }
   };
 
@@ -352,6 +368,11 @@ const UiInspectorPage = ({
                         <div className="ui-node-meta-row">
                           <span className="ui-node-meta-label">Flags</span>
                           <span className="ui-node-meta-value">{selectedSelectors.flags.join(", ")}</span>
+                        </div>
+                      )}
+                      {selectorCopyError && (
+                        <div className="inline-alert error" role="alert">
+                          {selectorCopyError}
                         </div>
                       )}
                     </>

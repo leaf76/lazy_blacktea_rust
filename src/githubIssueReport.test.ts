@@ -144,4 +144,26 @@ describe("buildGithubBugIssueUrl", () => {
     expect(parsed.searchParams.get("os")).toBe("Windows");
     expect(parsed.searchParams.get("logs")).toContain("trace_id: trace-abc");
   });
+
+  it("clamps oversized adbVersion and enforces the URL length budget", () => {
+    const url = buildGithubBugIssueUrl({
+      taskTitle: "Huge Failure",
+      taskKind: "shell",
+      serial: "device-001",
+      traceId: "trace-overflow",
+      message: "E".repeat(12000),
+      code: "ERR_SYSTEM",
+      exitCode: 1,
+      outputPath: "/tmp/log.txt",
+      diagnosticsPath: "/tmp/diag.zip",
+      diagnosticsError: "D".repeat(4000),
+      appVersion: "0.0.98",
+      osPlatform: "MacIntel",
+      adbVersion: "Android Debug Bridge ".repeat(60),
+    });
+
+    const parsed = new URL(url);
+    expect(url.length).toBeLessThanOrEqual(7500);
+    expect((parsed.searchParams.get("adb_version") ?? "").length).toBeLessThanOrEqual(200);
+  });
 });

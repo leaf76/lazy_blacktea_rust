@@ -4,10 +4,13 @@ import {
   ERROR_RECORDS_MAX_ITEMS,
   ERROR_RECORDS_STORAGE_KEY,
   appendErrorRecordToStorage,
+  clearStoredErrorRecords,
   createErrorRecord,
   createInitialErrorState,
   errorRecordsReducer,
   inflateStoredErrorState,
+  isErrorAlreadyRecorded,
+  markErrorAlreadyRecorded,
   normalizeStructuredError,
   parseStoredErrorState,
   readStoredErrorRecords,
@@ -195,5 +198,55 @@ describe("error record storage", () => {
       setErrorRecordSink(null);
       warnSpy.mockRestore();
     }
+  });
+
+  it("handles non-string optional fields, truncates float timestamps, and clears storage", () => {
+    const raw = JSON.stringify({
+      max_items: 200,
+      items: [
+        {
+          id: "corrupt-1",
+          title: "Corrupt",
+          source: "test.corrupt",
+          message: "Bad fields",
+          code: 12345,
+          trace_id: { nested: true },
+          serial: ["arr"],
+          route: false,
+          created_at: 1700000000123.789,
+        },
+      ],
+    });
+    const parsed = parseStoredErrorState(raw);
+    expect(parsed).not.toBeNull();
+    const inflated = inflateStoredErrorState(parsed!);
+    expect(inflated.items[0]).toMatchObject({
+      id: "corrupt-1",
+      code: null,
+      trace_id: null,
+      serial: null,
+      route: null,
+      created_at: 1700000000123,
+    });
+
+    const created = createErrorRecord({
+      title: "Auto Trace",
+      source: "test.trace",
+      message: "Missing trace id",
+    });
+    expect(created.trace_id).toBeTruthy();
+
+    appendErrorRecordToStorage(created);
+    expect(readStoredErrorRecords()).toHaveLength(1);
+    clearStoredErrorRecords();
+    expect(readStoredErrorRecords()).toEqual([]);
+  });
+
+  it("tracks already-recorded error objects via WeakSet helpers", () => {
+    const err = new Error("Already handled");
+    expect(isErrorAlreadyRecorded(err)).toBe(false);
+    markErrorAlreadyRecorded(err);
+    expect(isErrorAlreadyRecorded(err)).toBe(true);
+    expect(isErrorAlreadyRecorded("primitive")).toBe(false);
   });
 });

@@ -18,6 +18,7 @@ import {
   type AdbCommandRunResult,
   type AdbCommandLibraryEntry,
 } from "./adbCommandLibrary";
+import { recordExternalAppError } from "./errorRecords";
 import type { AdbCommandLibrarySettings, AdbCommandRisk } from "./types";
 
 type CommandDraft = {
@@ -277,7 +278,19 @@ export function AdbCommandLibraryPanel({
 
   const handleImportFile = async (file: File) => {
     setImportError(null);
-    const content = await file.text();
+    let content = "";
+    try {
+      content = await file.text();
+    } catch (error) {
+      recordExternalAppError({
+        title: "Import ADB Command Pack",
+        source: "adb_library.import_file",
+        error,
+      });
+      setImportError("Failed to read the selected command pack file.");
+      onNotify("Failed to read the selected command pack file.", "error");
+      return;
+    }
     const parsed = parseAdbCommandPackJson(content);
     if (!parsed.ok) {
       setImportError(parsed.error);
@@ -300,7 +313,12 @@ export function AdbCommandLibraryPanel({
     try {
       downloadJsonFile(EXAMPLE_ADB_COMMAND_PACK_FILENAME, examplePackJson);
       onNotify("Example pack download started.", "info");
-    } catch {
+    } catch (error) {
+      recordExternalAppError({
+        title: "Download Example Command Pack",
+        source: "adb_library.download_example",
+        error,
+      });
       setImportError("Download failed. Copy the example pack instead.");
       onNotify("Download failed. Copy the example pack instead.", "error");
     }
@@ -316,7 +334,12 @@ export function AdbCommandLibraryPanel({
     try {
       downloadJsonFile(CUSTOM_ADB_COMMAND_PACK_FILENAME, content);
       onNotify("Custom command pack export started.", "info");
-    } catch {
+    } catch (error) {
+      recordExternalAppError({
+        title: "Export Custom Command Pack",
+        source: "adb_library.export_custom",
+        error,
+      });
       await onCopyText(content, "Custom command pack copied.");
     }
   };

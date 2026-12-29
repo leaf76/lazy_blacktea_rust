@@ -137,15 +137,23 @@ fn write_stdin_command_with_timeout(
         .spawn()
         .map_err(|err| format!("failed to spawn {program}: {err}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
+    let stdin_pipe = match child.stdin.take() {
+        Some(stdin) => stdin,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to capture stdin for {program}"));
+        }
+    };
+
+    let payload = input.to_vec();
+    let program_name = program.to_string();
+    let writer_handle = std::thread::spawn(move || -> Result<(), String> {
+        let mut stdin = stdin_pipe;
         stdin
-            .write_all(input)
-            .map_err(|err| format!("failed to write stdin to {program}: {err}"))?;
-    } else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("failed to capture stdin for {program}"));
-    }
+            .write_all(&payload)
+            .map_err(|err| format!("failed to write stdin to {program_name}: {err}"))
+    });
 
     let start = Instant::now();
     let mut poll_interval = Duration::from_millis(2);
@@ -153,15 +161,19 @@ fn write_stdin_command_with_timeout(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
+                let write_res = writer_handle
+                    .join()
+                    .unwrap_or_else(|_| Err(format!("stdin writer panicked for {program}")));
+                if !status.success() {
+                    return Err(format!("{program} exited with status {status}"));
                 }
-                return Err(format!("{program} exited with status {status}"));
+                return write_res;
             }
             Ok(None) => {
                 if start.elapsed() > timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = writer_handle.join();
                     return Err(format!("{program} timed out"));
                 }
                 std::thread::sleep(poll_interval);
@@ -170,6 +182,7 @@ fn write_stdin_command_with_timeout(
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = writer_handle.join();
                 return Err(format!("failed to poll {program}: {err}"));
             }
         }
@@ -357,9 +370,9 @@ fn write_clipboard_windows<R: Runtime>(
     let text_owned = text.to_string();
     let mut plugin_retry_strategy = move || -> StrategyOutcome {
         let mut last_outcome = StrategyOutcome::Failed("no attempts executed".to_string());
-        for attempt in 0..3 {
+        for attempt in 0..5 {
             if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(25 * attempt as u64));
+                std::thread::sleep(Duration::from_millis(40 * attempt as u64));
             }
             last_outcome = match app_handle.clipboard().write_text(text_owned.clone()) {
                 Ok(()) => match app_handle.clipboard().read_text() {

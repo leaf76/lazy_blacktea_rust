@@ -7,7 +7,6 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
-import { createPortal } from "react-dom";
 import { DeviceGroupPanel } from "../DeviceGroupPanel";
 import { DeviceQuickFilterBar } from "../DeviceQuickFilterBar";
 import {
@@ -32,10 +31,8 @@ import {
   getDevicePlatform,
   type DeviceContextActionId,
   type DeviceGroupOption,
-  type DeviceInfoCopyItem,
   type DeviceItemInfoFieldId,
   type DeviceQuickMenuAction,
-  type DeviceQuickMenuSection,
   type DeviceQuickMenuSource,
 } from "../deviceUtils";
 import {
@@ -43,30 +40,11 @@ import {
   type ScreenRecordPendingAction,
 } from "../screenRecord";
 import type { AppConfig, DeviceInfo, ScreenRecordStatus } from "../types";
-import type { ContextMenuPosition } from "../appsUtils";
 
 export type DeviceSelectionMode = "single" | "multi";
 
 export type DeviceCatalogActionEntry = DeviceQuickMenuAction & {
   onSelect: () => void;
-};
-
-export type DeviceContextMenuState = {
-  x: number;
-  y: number;
-  serial: string;
-  source: DeviceQuickMenuSource;
-  outputPath: string | null;
-  visibleActionIds: DeviceContextActionId[] | null;
-};
-
-export type DeviceContextSubmenuState = {
-  x: number;
-  y: number;
-  triggerLeft: number;
-  triggerRight: number;
-  title: string;
-  items: DeviceInfoCopyItem[];
 };
 
 export type DevicesPageProps = {
@@ -154,21 +132,7 @@ export type DevicesPageProps = {
   onClearGroupAssignment: () => Promise<void>;
   onApplyDeviceGroupFilter: (group: string) => void;
   onClearDeviceGroupFilter: () => void;
-  deviceContextMenu: DeviceContextMenuState | null;
-  deviceContextMenuPosition: ContextMenuPosition | null;
-  deviceContextMenuRef: RefObject<HTMLDivElement | null>;
-  onCloseDeviceContextMenu: () => void;
-  deviceContextMenuHeaderTitle: string;
-  deviceContextMenuHeaderSub: string;
-  deviceContextMenuSections: DeviceQuickMenuSection[];
-  deviceActionCatalogMap: Map<DeviceContextActionId, DeviceCatalogActionEntry>;
-  onOpenDeviceInfoCopySubmenu: (triggerEl: HTMLButtonElement) => void;
-  onOpenExternalPath: (path: string) => Promise<void>;
-  deviceContextSubmenu: DeviceContextSubmenuState | null;
-  deviceContextSubmenuPosition: ContextMenuPosition | null;
-  deviceContextSubmenuRef: RefObject<HTMLDivElement | null>;
-  deviceContextMenuCopyItemsCount: number;
-  onCopyDeviceInfoValue: (value: string, message: string) => Promise<void>;
+  isDeviceContextMenuOpen: boolean;
 };
 
 export const DevicesPage = memo(function DevicesPage({
@@ -241,21 +205,7 @@ export const DevicesPage = memo(function DevicesPage({
   onClearGroupAssignment,
   onApplyDeviceGroupFilter,
   onClearDeviceGroupFilter,
-  deviceContextMenu,
-  deviceContextMenuPosition,
-  deviceContextMenuRef,
-  onCloseDeviceContextMenu,
-  deviceContextMenuHeaderTitle,
-  deviceContextMenuHeaderSub,
-  deviceContextMenuSections,
-  deviceActionCatalogMap,
-  onOpenDeviceInfoCopySubmenu,
-  onOpenExternalPath,
-  deviceContextSubmenu,
-  deviceContextSubmenuPosition,
-  deviceContextSubmenuRef,
-  deviceContextMenuCopyItemsCount,
-  onCopyDeviceInfoValue,
+  isDeviceContextMenuOpen,
 }: DevicesPageProps) {
   return (
     <div className="page-section page-section-stretch devices-workspace">
@@ -271,7 +221,7 @@ export const DevicesPage = memo(function DevicesPage({
         </div>
       </div>
       <section
-        className={`panel panel-stretch logcat-panel device-manager-panel${deviceContextMenu ? " is-context-menu-open" : ""}`}
+        className={`panel panel-stretch logcat-panel device-manager-panel${isDeviceContextMenuOpen ? " is-context-menu-open" : ""}`}
       >
         <div className="panel-header">
           <div>
@@ -799,116 +749,6 @@ export const DevicesPage = memo(function DevicesPage({
             onClearFilter={onClearDeviceGroupFilter}
           />
         </div>
-        {deviceContextMenu &&
-          typeof document !== "undefined" &&
-          createPortal(
-            <>
-              <div className="context-menu-backdrop" onClick={onCloseDeviceContextMenu} />
-              <div
-                ref={deviceContextMenuRef}
-                className="context-menu context-menu-scrollable"
-                style={{
-                  top: deviceContextMenuPosition?.top ?? deviceContextMenu.y,
-                  left: deviceContextMenuPosition?.left ?? deviceContextMenu.x,
-                  maxHeight: deviceContextMenuPosition?.maxHeight,
-                  width: 230,
-                }}
-              >
-                <div className="context-menu-header">
-                  <span className="context-menu-header-title">
-                    {deviceContextMenuHeaderTitle}
-                  </span>
-                  <span className="context-menu-header-sub">{deviceContextMenuHeaderSub}</span>
-                </div>
-                {deviceContextMenuSections.map((section, index) => (
-                  <div key={section.id}>
-                    {index > 0 && <div className="context-menu-sep" />}
-                    <div className="context-menu-section-label">{section.title}</div>
-                    {section.actions.map((action) => {
-                      const catalogAction = deviceActionCatalogMap.get(action.id);
-                      const disabled =
-                        action.disabled ||
-                        (action.id === "open_output" && !deviceContextMenu.outputPath) ||
-                        (!catalogAction && action.id !== "open_output");
-                      const hasSubmenu = action.id === "copy_device_info";
-                      return (
-                        <button
-                          key={action.id}
-                          type="button"
-                          className={`context-menu-item${action.tone === "danger" ? " danger" : ""}${hasSubmenu ? " has-submenu" : ""}`}
-                          onClick={(event) => {
-                            if (hasSubmenu) {
-                              event.stopPropagation();
-                              onOpenDeviceInfoCopySubmenu(event.currentTarget);
-                              return;
-                            }
-                            if (action.id === "open_output") {
-                              if (deviceContextMenu.outputPath) {
-                                void onOpenExternalPath(deviceContextMenu.outputPath);
-                              }
-                            } else {
-                              catalogAction?.onSelect();
-                            }
-                            onCloseDeviceContextMenu();
-                          }}
-                          disabled={disabled}
-                        >
-                          {hasSubmenu ? (
-                            <>
-                              <span className="context-menu-item-label">{action.label}</span>
-                              <span className="context-menu-item-caret" aria-hidden="true">
-                                ›
-                              </span>
-                            </>
-                          ) : (
-                            action.label
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ))}
-              </div>
-              {deviceContextSubmenu && (
-                <div
-                  ref={deviceContextSubmenuRef}
-                  className="context-menu context-menu-submenu"
-                  style={{
-                    top: deviceContextSubmenuPosition?.top ?? deviceContextSubmenu.y,
-                    left: deviceContextSubmenuPosition?.left ?? deviceContextSubmenu.x,
-                    maxHeight: deviceContextSubmenuPosition?.maxHeight,
-                    width: 250,
-                  }}
-                >
-                  <div className="context-menu-header">
-                    <span className="context-menu-header-title">{deviceContextSubmenu.title}</span>
-                    <span className="context-menu-header-sub">
-                      {deviceContextMenuCopyItemsCount
-                        ? `${deviceContextMenuCopyItemsCount} copy options`
-                        : "Copy individual fields"}
-                    </span>
-                  </div>
-                  {deviceContextSubmenu.items.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className="context-menu-item"
-                      onClick={() => {
-                        void onCopyDeviceInfoValue(
-                          item.value,
-                          item.id === "all" ? "Device info copied." : `${item.label} copied.`,
-                        );
-                        onCloseDeviceContextMenu();
-                      }}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </>,
-            document.body,
-          )}
       </section>
     </div>
   );

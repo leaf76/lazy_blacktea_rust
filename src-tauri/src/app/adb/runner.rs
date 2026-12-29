@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::app::error::AppError;
+use tracing::warn;
 
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -30,6 +31,12 @@ pub struct CommandOutput {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: Option<i32>,
+}
+
+impl CommandOutput {
+    pub fn is_success(&self) -> bool {
+        self.exit_code == Some(0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -107,7 +114,15 @@ pub fn run_command_bytes_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| AppError::system(format!("Failed to spawn command: {err}"), trace_id))?;
+        .map_err(|err| {
+            warn!(
+                trace_id = %trace_id,
+                program = %program,
+                error = %err,
+                "Failed to spawn subprocess"
+            );
+            AppError::system(format!("Failed to spawn command: {err}"), trace_id)
+        })?;
 
     // Drain stdout/stderr in parallel; otherwise, a chatty child process can block once the pipe
     // buffer fills, and we will incorrectly hit the timeout.
@@ -138,14 +153,28 @@ pub fn run_command_bytes_with_timeout(
                     let _ = child.wait();
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
+                    warn!(
+                        trace_id = %trace_id,
+                        program = %program,
+                        timeout_ms = timeout.as_millis() as u64,
+                        "Subprocess timed out"
+                    );
                     return Err(AppError::system("Command timed out".to_string(), trace_id));
                 }
                 std::thread::sleep(poll_interval);
                 poll_interval = (poll_interval * 2).min(max_poll_interval);
             }
             Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
+                warn!(
+                    trace_id = %trace_id,
+                    program = %program,
+                    error = %err,
+                    "Failed to poll subprocess"
+                );
                 return Err(AppError::system(
                     format!("Failed to poll command: {err}"),
                     trace_id,

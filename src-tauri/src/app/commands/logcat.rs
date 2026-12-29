@@ -11,6 +11,7 @@ use chrono::Utc;
 use tauri::{AppHandle, Emitter, State};
 use tracing::warn;
 
+use crate::app::adb::paths::sanitize_filename_component;
 use crate::app::adb::runner::{new_background_command, run_adb};
 use crate::app::config::load_config;
 use crate::app::error::AppError;
@@ -565,7 +566,7 @@ pub fn clear_logcat(
         "-c".to_string(),
     ];
     let output = run_adb(&adb_program, &args, &trace_id)?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             format!("Logcat clear failed: {}", output.stderr),
             &trace_id,
@@ -605,8 +606,9 @@ pub fn export_logcat(
     })?;
 
     let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
+    let safe_serial = sanitize_filename_component(&serial);
     let output_path =
-        PathBuf::from(&resolved_dir).join(format!("logcat_{}_{}.txt", serial, timestamp));
+        PathBuf::from(&resolved_dir).join(format!("logcat_{}_{}.txt", safe_serial, timestamp));
     let payload = lines.join("\n");
     fs::write(&output_path, payload).map_err(|err| {
         AppError::system(format!("Failed to write logcat file: {err}"), &trace_id)

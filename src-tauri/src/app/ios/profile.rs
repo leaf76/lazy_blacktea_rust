@@ -164,7 +164,7 @@ fn cfgutil_devices(trace_id: &str) -> Result<Vec<CfgutilDevice>, AppError> {
         IOS_DISCOVERY_TIMEOUT,
         trace_id,
     )?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             humanize_ios_tool_error(&format!("cfgutil list failed: {}", output.stderr.trim())),
             trace_id,
@@ -264,7 +264,7 @@ pub fn install_configuration_profile(
             continue;
         };
         match install_configuration_profile_on_ecid(&device.ecid, &profile_path, trace_id) {
-            Ok(output) if output.exit_code.unwrap_or_default() == 0 => {
+            Ok(output) if output.is_success() => {
                 results.push(IosProfileInstallResult {
                     serial,
                     status: IosProfileInstallStatus::Installed,

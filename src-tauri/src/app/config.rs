@@ -644,7 +644,9 @@ pub const TERMINAL_PERSIST_MAX_LINE_CHARS: usize = 8_000;
 pub fn clamp_terminal_buffer_lines(lines: &mut Vec<String>) {
     for line in lines.iter_mut() {
         if line.len() > TERMINAL_PERSIST_MAX_LINE_CHARS {
-            line.truncate(TERMINAL_PERSIST_MAX_LINE_CHARS);
+            let boundary =
+                crate::app::adb::paths::floor_char_boundary(line, TERMINAL_PERSIST_MAX_LINE_CHARS);
+            line.truncate(boundary);
         }
     }
     if lines.len() > TERMINAL_PERSIST_MAX_LINES {
@@ -1810,5 +1812,16 @@ mod tests {
 
         let reloaded = load_config_from_path(&path, "c1-corrupt").expect("reload");
         assert_eq!(reloaded.ui.theme, config.ui.theme);
+    }
+
+    #[test]
+    fn clamp_terminal_buffer_lines_respects_utf8_boundaries() {
+        let mut lines = vec![format!(
+            "{}中文字測試",
+            "a".repeat(TERMINAL_PERSIST_MAX_LINE_CHARS - 1)
+        )];
+        clamp_terminal_buffer_lines(&mut lines);
+        assert!(lines[0].len() <= TERMINAL_PERSIST_MAX_LINE_CHARS);
+        assert_eq!(lines[0].len(), TERMINAL_PERSIST_MAX_LINE_CHARS - 1);
     }
 }

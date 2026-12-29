@@ -1,3 +1,5 @@
+import { recordExternalAppError } from "./errorRecords";
+
 export type StorageLike = {
   getItem: (key: string) => string | null;
   setItem: (key: string, value: string) => void;
@@ -421,9 +423,19 @@ export async function checkForUpdate(opts?: {
         return buildPublishingPendingResult(latestReleaseVersion);
       }
 
+      recordExternalAppError({
+        title: "Check for Updates",
+        source: "updater.check",
+        error,
+      });
       return { status: "error", message: UPDATE_MANIFEST_MISSING_MESSAGE };
     }
 
+    recordExternalAppError({
+      title: "Check for Updates",
+      source: "updater.check",
+      error,
+    });
     return { status: "error", message: GENERIC_UPDATE_CHECK_ERROR_MESSAGE };
   }
 }
@@ -460,6 +472,11 @@ export async function installUpdateAndRelaunch(
 
   if (installError) {
     console.warn("Failed to download/install update.", installError);
+    recordExternalAppError({
+      title: "Install Update",
+      source: "updater.install",
+      error: installError,
+    });
     return mapInstallErrorResult(extractErrorMessage(installError), normalizeVersionTag(update.version));
   }
 
@@ -468,6 +485,11 @@ export async function installUpdateAndRelaunch(
     await relaunch();
   } catch (error) {
     console.warn("Update installed, but failed to relaunch.", error);
+    recordExternalAppError({
+      title: "Relaunch After Update",
+      source: "updater.relaunch",
+      error,
+    });
     // The update should still be installed; ask the user to restart manually.
     return {
       status: "installed_needs_restart",

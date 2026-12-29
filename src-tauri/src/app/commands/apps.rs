@@ -185,11 +185,13 @@ fn extract_best_icon_from_apk(
         return Ok(None);
     };
 
-    let mut entry = zip
+    let entry = zip
         .by_index(index)
         .map_err(|err| AppError::system(format!("Failed to read icon entry: {err}"), trace_id))?;
+    const MAX_ICON_READ_BYTES: u64 = 1_000_000;
     let mut bytes = Vec::new();
     entry
+        .take(MAX_ICON_READ_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|err| AppError::system(format!("Failed to read icon bytes: {err}"), trace_id))?;
     Ok(Some((entry_name, bytes)))
@@ -224,7 +226,7 @@ pub fn list_apps(
     }
 
     let output = run_command_with_timeout(&adb_program, &args, Duration::from_secs(30), &trace_id)?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             format!("List apps failed: {}", output.stderr),
             &trace_id,
@@ -247,9 +249,7 @@ pub fn list_apps(
             Duration::from_secs(20),
             &trace_id,
         ) {
-            Ok(out) if out.exit_code.unwrap_or_default() == 0 => {
-                parse_dumpsys_package_versions(&out.stdout)
-            }
+            Ok(out) if out.is_success() => parse_dumpsys_package_versions(&out.stdout),
             _ => HashMap::new(),
         };
 
@@ -267,7 +267,7 @@ pub fn list_apps(
                 Duration::from_secs(30),
                 &trace_id,
             ) {
-                Ok(out) if out.exit_code.unwrap_or_default() == 0 => {
+                Ok(out) if out.is_success() => {
                     parsed_versions = parse_dumpsys_package_versions(&out.stdout);
                 }
                 Ok(out) => {
@@ -377,7 +377,7 @@ pub fn get_app_icon(
             Duration::from_secs(10),
             &trace_id,
         )?;
-        if output.exit_code.unwrap_or_default() != 0 {
+        if !output.is_success() {
             return Err(AppError::dependency(
                 format!("pm path failed: {}", output.stderr.trim()),
                 &trace_id,
@@ -410,7 +410,7 @@ pub fn get_app_icon(
         let _permit = state.scheduler.acquire_global();
         run_command_with_timeout(&adb_program, &pull_args, Duration::from_secs(60), &trace_id)?
     };
-    if pull_output.exit_code.unwrap_or_default() != 0 {
+    if !pull_output.is_success() {
         return Err(AppError::dependency(
             format!("Pull APK failed: {}", pull_output.stderr.trim()),
             &trace_id,
@@ -487,7 +487,7 @@ pub fn get_app_basic_info(
     ];
     let output =
         run_command_with_timeout(&adb_program, &dump_args, Duration::from_secs(10), &trace_id)?;
-    if output.exit_code.unwrap_or_default() != 0 {
+    if !output.is_success() {
         return Err(AppError::dependency(
             format!("Get app info failed: {}", output.stderr),
             &trace_id,
@@ -536,7 +536,7 @@ pub fn get_app_basic_info(
         &trace_id,
     ) {
         Ok(out) => {
-            if out.exit_code.unwrap_or_default() != 0 {
+            if !out.is_success() {
                 warn!(
                     trace_id = %trace_id,
                     package_name = %package_name,
@@ -636,7 +636,7 @@ pub fn uninstall_app(
     }
     args.push(package_name);
     let output = run_command_with_timeout(&adb_program, &args, Duration::from_secs(30), &trace_id)?;
-    let success = output.stdout.contains("Success") || output.exit_code.unwrap_or_default() == 0;
+    let success = output.stdout.contains("Success") || output.is_success();
 
     Ok(CommandResponse {
         trace_id,
@@ -662,7 +662,7 @@ fn try_get_device_file_size_bytes(
     if let Ok(out) =
         run_command_with_timeout(adb_program, &stat_args, Duration::from_secs(5), trace_id)
     {
-        if out.exit_code.unwrap_or_default() == 0 {
+        if out.is_success() {
             if let Some(size) = parse_stat_size_output(&out.stdout) {
                 return Some(size);
             }
@@ -679,7 +679,7 @@ fn try_get_device_file_size_bytes(
     ];
     let out =
         run_command_with_timeout(adb_program, &ls_args, Duration::from_secs(5), trace_id).ok()?;
-    if out.exit_code.unwrap_or_default() != 0 {
+    if !out.is_success() {
         return None;
     }
 
@@ -738,7 +738,7 @@ pub fn force_stop_app(
 
     Ok(CommandResponse {
         trace_id,
-        data: output.exit_code.unwrap_or_default() == 0,
+        data: output.is_success(),
     })
 }
 
@@ -762,8 +762,7 @@ pub fn clear_app_data(
         package_name,
     ];
     let output = run_command_with_timeout(&adb_program, &args, Duration::from_secs(20), &trace_id)?;
-    let success = output.stdout.to_lowercase().contains("success")
-        || output.exit_code.unwrap_or_default() == 0;
+    let success = output.stdout.to_lowercase().contains("success") || output.is_success();
 
     Ok(CommandResponse {
         trace_id,
@@ -851,7 +850,7 @@ pub fn open_app_info(
         output.stdout.to_lowercase(),
         output.stderr.to_lowercase()
     );
-    if output.exit_code.unwrap_or_default() != 0
+    if !output.is_success()
         || combined.contains("error")
         || combined.contains("exception")
         || combined.contains("unable")
@@ -866,14 +865,38 @@ pub fn open_app_info(
             "com.android.settings/.applications.InstalledAppDetails".to_string(),
             "-e".to_string(),
             "package".to_string(),
-            package_name,
+            package_name.clone(),
         ];
-        let _ = run_command_with_timeout(
+        let legacy_output = run_command_with_timeout(
             &adb_program,
             &legacy_args,
             Duration::from_secs(10),
             &trace_id,
         )?;
+        let legacy_combined = format!(
+            "{}{}",
+            legacy_output.stdout.to_lowercase(),
+            legacy_output.stderr.to_lowercase()
+        );
+        if !legacy_output.is_success()
+            || legacy_combined.contains("error")
+            || legacy_combined.contains("exception")
+            || legacy_combined.contains("unable")
+        {
+            let detail = if !legacy_output.stderr.trim().is_empty() {
+                legacy_output.stderr.trim()
+            } else if !legacy_output.stdout.trim().is_empty() {
+                legacy_output.stdout.trim()
+            } else if !output.stderr.trim().is_empty() {
+                output.stderr.trim()
+            } else {
+                "Unable to open app info screen."
+            };
+            return Err(AppError::dependency(
+                format!("Failed to open app info for {package_name}: {detail}"),
+                &trace_id,
+            ));
+        }
     }
 
     Ok(CommandResponse {

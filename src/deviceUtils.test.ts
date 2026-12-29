@@ -338,6 +338,20 @@ describe("deviceUtils", () => {
     expect(filterDevicesBySearch([device], "iphone")).toEqual([device]);
     expect(formatDeviceInfoMarkdown(device)).toContain("**Platform:** iOS");
     expect(buildDeviceInfoCopyItems(device).map((item) => item.id)).toContain("trust");
+
+    const summaryOnlyIos: DeviceInfo = {
+      ...device,
+      detail: {
+        ...device.detail!,
+        product_type: null,
+      },
+      summary: {
+        ...device.summary,
+        product: "iPhone16,1",
+      },
+    };
+    const fallbackItems = buildDeviceInfoCopyItems(summaryOnlyIos);
+    expect(fallbackItems.find((item) => item.id === "product_type")?.value).toBe("iPhone16,1");
   });
 
   it("builds Linux iOS tool guidance without treating devicectl as required", () => {
