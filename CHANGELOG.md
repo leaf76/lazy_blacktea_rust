@@ -2,6 +2,13 @@
 
 All notable changes to **Lazy Blacktea (Tauri / Rust)** are documented in this file.
 
+## 0.0.99 - 2026-12-29
+
+### Fixed
+- **Linux Wayland / GNOME Clipboard**: Switched Linux `write_clipboard_text` to prioritize GTK3's native `gtk::Clipboard` (`set_text` + `store` + `display.sync()` + `wait_for_text`) on the GTK main thread, using the focused window's native Wayland `wl_data_device` protocol so copying works on GNOME/Mutter Wayland without `ext-data-control` / `wlr-data-control` (fixing silent XWayland isolation where `arboard` self-verified inside XWayland while pasting into native Wayland apps yielded empty text).
+- **No Unverified WebView Fallback in Desktop Mode**: Stopped `copyTextToClipboard` from falling back to unverified `navigator.clipboard` / `document.execCommand` when running inside Tauri, preventing false "copied" toasts if the desktop clipboard backend fails.
+- **App Icon Error Noise**: Disabled Task Center error recording on best-effort `get_app_icon` thumbnail fetches so missing or relocated APK paths no longer flood `frontend_errors.json`.
+
 ## 0.0.98 - 2026-12-29
 
 ### Added
