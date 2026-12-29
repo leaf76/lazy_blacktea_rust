@@ -40,6 +40,7 @@ use crate::app::adb::screen_record::{
     MAX_ADB_SCREEN_RECORD_TIME_LIMIT_SEC,
 };
 use crate::app::adb::transfer::parse_progress_percent;
+use crate::app::clipboard;
 use crate::app::config::{
     clamp_terminal_buffer_lines, import_theme_background_from_path, load_config,
     normalize_config_for_save, save_config, AppConfig,
@@ -47,12 +48,13 @@ use crate::app::config::{
 use crate::app::diagnostics;
 use crate::app::error::AppError;
 use crate::app::ios as ios_service;
+use crate::app::logging;
 use crate::app::models::{
     AdbInfo, ApkBatchInstallResult, ApkInfo, ApkInstallErrorCode, ApkInstallResult,
-    CommandResponse, CommandResult, DeviceCapabilities, DeviceDetail, DeviceInfo,
-    HostCommandResult, ScrcpyInfo, ScreenRecordStartResult, ScreenRecordStatus,
-    ScreenRecordStopResult, TerminalEvent, TerminalSessionInfo, UiHierarchyCaptureResult,
-    UiHierarchyExportResult,
+    ClipboardWriteResult, CommandResponse, CommandResult, DeviceCapabilities, DeviceDetail,
+    DeviceInfo, FrontendErrorRecord, HostCommandResult, ScrcpyInfo, ScreenRecordStartResult,
+    ScreenRecordStatus, ScreenRecordStopResult, TerminalEvent, TerminalSessionInfo,
+    UiHierarchyCaptureResult, UiHierarchyExportResult,
 };
 use crate::app::perf::parse::parse_mem_totals;
 use crate::app::state::{
@@ -1348,8 +1350,52 @@ pub fn check_adb(
 }
 
 #[tauri::command(async)]
+pub fn write_clipboard_text(
+    app: AppHandle,
+    text: String,
+    trace_id: Option<String>,
+) -> Result<CommandResponse<ClipboardWriteResult>, AppError> {
+    let trace_id = resolve_trace_id(trace_id);
+    let result = clipboard::write_text_verified(&app, &text, &trace_id)?;
+    Ok(CommandResponse {
+        trace_id,
+        data: result,
+    })
+}
+
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub fn log_frontend_error(
+    title: String,
+    source: String,
+    message: String,
+    code: Option<String>,
+    serial: Option<String>,
+    route: Option<String>,
+    level: Option<String>,
+    trace_id: Option<String>,
+) -> Result<CommandResponse<bool>, AppError> {
+    let trace_id = resolve_trace_id(trace_id);
+    let sanitized = logging::sanitize_frontend_error(
+        &title,
+        &source,
+        &message,
+        code.as_deref(),
+        serial.as_deref(),
+        route.as_deref(),
+        level.as_deref(),
+    );
+    logging::emit_frontend_error_log(&sanitized, &trace_id);
+    Ok(CommandResponse {
+        trace_id,
+        data: true,
+    })
+}
+
+#[tauri::command(async)]
 pub fn export_diagnostics_bundle(
     output_dir: Option<String>,
+    frontend_errors: Option<Vec<FrontendErrorRecord>>,
     trace_id: Option<String>,
 ) -> Result<CommandResponse<String>, AppError> {
     let trace_id = resolve_trace_id(trace_id);
@@ -1368,7 +1414,12 @@ pub fn export_diagnostics_bundle(
         }
     };
 
-    let bundle_path = diagnostics::export_diagnostics_bundle(&adb_program, output_dir, &trace_id)?;
+    let bundle_path = diagnostics::export_diagnostics_bundle(
+        &adb_program,
+        output_dir,
+        frontend_errors,
+        &trace_id,
+    )?;
     Ok(CommandResponse {
         trace_id,
         data: bundle_path.to_string_lossy().to_string(),

@@ -100,4 +100,52 @@ describe("api error reporting", () => {
     const parsed = parseStoredErrorState(window.localStorage.getItem(ERROR_RECORDS_STORAGE_KEY) ?? "");
     expect(parsed).toBeNull();
   });
+
+  it("forwards recorded errors to backend log_frontend_error and attaches stored errors to diagnostics export", async () => {
+    const invokeMock = invoke as unknown as ReturnType<typeof vi.fn>;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "check_adb") {
+        return Promise.reject({
+          error: "ADB missing",
+          code: "ERR_DEPENDENCY",
+          trace_id: "trace-123",
+        });
+      }
+      if (command === "log_frontend_error") {
+        return Promise.resolve({ trace_id: "trace-123", data: true });
+      }
+      if (command === "export_diagnostics_bundle") {
+        return Promise.resolve({ trace_id: "trace-123", data: "/tmp/diag.zip" });
+      }
+      return Promise.resolve({ trace_id: "trace-123", data: null });
+    });
+
+    const { checkAdb, exportDiagnosticsBundle } = await import("./api");
+    await expect(checkAdb()).rejects.toMatchObject({ code: "ERR_DEPENDENCY" });
+
+    expect(invokeMock).toHaveBeenCalledWith(
+      "log_frontend_error",
+      expect.objectContaining({
+        title: "ADB Check",
+        source: "adb.check",
+        code: "ERR_DEPENDENCY",
+        trace_id: "trace-123",
+      }),
+    );
+
+    await exportDiagnosticsBundle("/tmp");
+    expect(invokeMock).toHaveBeenCalledWith(
+      "export_diagnostics_bundle",
+      expect.objectContaining({
+        output_dir: "/tmp",
+        outputDir: "/tmp",
+        frontend_errors: expect.arrayContaining([
+          expect.objectContaining({
+            title: "ADB Check",
+            source: "adb.check",
+          }),
+        ]),
+      }),
+    );
+  });
 });

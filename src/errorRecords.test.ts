@@ -10,8 +10,10 @@ import {
   inflateStoredErrorState,
   normalizeStructuredError,
   parseStoredErrorState,
+  readStoredErrorRecords,
   recordExternalAppError,
   sanitizeErrorStateForStorage,
+  setErrorRecordSink,
 } from "./errorRecords";
 
 const createMockWindow = () => {
@@ -169,5 +171,29 @@ describe("error record storage", () => {
     }
     expect(next.items).toHaveLength(ERROR_RECORDS_MAX_ITEMS);
     expect(next.items[0].id).toBe(`id-${ERROR_RECORDS_MAX_ITEMS + 4}`);
+  });
+
+  it("reads stored records and invokes external sink without throwing on sink failure", () => {
+    vi.stubGlobal("crypto", { randomUUID: () => "sink-err-1" });
+    const sink = vi.fn().mockImplementation(() => {
+      throw new Error("sink unavailable");
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    setErrorRecordSink(sink);
+    try {
+      recordExternalAppError({
+        title: "Copy Device Info",
+        source: "devices.copy_info",
+        message: "Clipboard unavailable",
+      });
+      expect(sink).toHaveBeenCalledTimes(1);
+      expect(readStoredErrorRecords()[0]).toMatchObject({
+        id: "sink-err-1",
+        title: "Copy Device Info",
+      });
+    } finally {
+      setErrorRecordSink(null);
+      warnSpy.mockRestore();
+    }
   });
 });

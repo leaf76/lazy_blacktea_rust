@@ -8,8 +8,8 @@ use app::commands::{
     force_stop_app, generate_bugreport, get_app_basic_info, get_app_icon, get_config,
     get_ios_syslog_status, get_logcat_status, get_screen_record_status, import_theme_background,
     inspect_apk, install_apk_batch, install_ios_configuration_profile, launch_app, launch_scrcpy,
-    list_apps, list_device_files, list_devices, load_legacy_logcat_presets, mkdir_device_dir,
-    open_app_info, persist_terminal_state, prepare_bugreport_extract_index,
+    list_apps, list_device_files, list_devices, load_legacy_logcat_presets, log_frontend_error,
+    mkdir_device_dir, open_app_info, persist_terminal_state, prepare_bugreport_extract_index,
     prepare_bugreport_logcat, preview_local_file, pull_device_dcim_batch, pull_device_file,
     push_device_file, query_bugreport_extract, query_bugreport_logcat,
     query_bugreport_logcat_around, reboot_devices, rename_device_path, reset_config, run_shell,
@@ -18,7 +18,8 @@ use app::commands::{
     start_device_tracking, start_ios_syslog, start_logcat, start_net_profiler, start_perf_monitor,
     start_screen_record, start_terminal_session, stop_bluetooth_monitor, stop_device_tracking,
     stop_ios_syslog, stop_logcat, stop_net_profiler, stop_perf_monitor, stop_screen_record,
-    stop_terminal_session, uninstall_app, validate_mobileconfig, write_terminal_session,
+    stop_terminal_session, uninstall_app, validate_mobileconfig, write_clipboard_text,
+    write_terminal_session,
 };
 use app::logging::init_logging;
 use app::state::AppState;
@@ -43,6 +44,8 @@ pub fn run() {
             import_theme_background,
             check_adb,
             check_ios_tools,
+            write_clipboard_text,
+            log_frontend_error,
             export_diagnostics_bundle,
             list_devices,
             start_device_tracking,

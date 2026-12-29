@@ -251,9 +251,45 @@ export const emitRecordedErrorEvent = (record: ErrorRecord) => {
   );
 };
 
+export type ErrorRecordSink = (record: ErrorRecord) => void;
+
+let externalErrorSink: ErrorRecordSink | null = null;
+
+export const setErrorRecordSink = (sink: ErrorRecordSink | null) => {
+  externalErrorSink = sink;
+};
+
+export const readStoredErrorRecords = (limit = ERROR_RECORDS_MAX_ITEMS): ErrorRecord[] => {
+  if (typeof window === "undefined") {
+    return [];
+  }
+  try {
+    const raw = window.localStorage.getItem(ERROR_RECORDS_STORAGE_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed = parseStoredErrorState(raw);
+    if (!parsed) {
+      return [];
+    }
+    const inflated = inflateStoredErrorState(parsed);
+    return inflated.items.slice(0, Math.max(0, limit));
+  } catch (error) {
+    console.warn("Failed to read stored error records.", error);
+    return [];
+  }
+};
+
 export const recordExternalAppError = (input: ErrorRecordInput): ErrorRecord => {
   const record = createErrorRecord(input);
   appendErrorRecordToStorage(record);
   emitRecordedErrorEvent(record);
+  if (externalErrorSink) {
+    try {
+      externalErrorSink(record);
+    } catch (error) {
+      console.warn("Failed to forward error record to sink.", error);
+    }
+  }
   return record;
 };

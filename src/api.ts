@@ -16,6 +16,7 @@ import type {
   BugreportLogSearchResult,
   BugreportLogSummary,
   BugreportResult,
+  ClipboardWriteResult,
   CommandResponse,
   CommandResult,
   DeviceFileEntry,
@@ -36,7 +37,12 @@ import type {
   UiHierarchyCaptureResult,
   UiHierarchyExportResult,
 } from "./types";
-import { recordExternalAppError } from "./errorRecords";
+import {
+  readStoredErrorRecords,
+  recordExternalAppError,
+  setErrorRecordSink,
+  type ErrorRecord,
+} from "./errorRecords";
 import { isTauriRuntime } from "./tauriEnv";
 
 const createTraceId = () => crypto.randomUUID();
@@ -119,6 +125,8 @@ const COMMAND_ERROR_META: Record<string, { title: string; source: string }> = {
   query_bugreport_logcat: { title: "Query Bugreport Logcat", source: "bugreport.logcat.query" },
   search_bugreport_logcat: { title: "Search Bugreport Logcat", source: "bugreport.logcat.search" },
   query_bugreport_logcat_around: { title: "Query Bugreport Context", source: "bugreport.logcat.around" },
+  write_clipboard_text: { title: "Copy to Clipboard", source: "clipboard.write" },
+  log_frontend_error: { title: "Log Frontend Error", source: "logging.frontend" },
   export_diagnostics_bundle: { title: "Export Diagnostics Bundle", source: "diagnostics.export" },
 };
 
@@ -202,11 +210,78 @@ export const checkIosTools = async () => {
   });
 };
 
-export const exportDiagnosticsBundle = async (outputDir?: string) => {
+export const writeClipboardText = async (text: string, options?: InvokeErrorOptions) => {
   const traceId = createTraceId();
+  return tauriInvoke<CommandResponse<ClipboardWriteResult>>(
+    "write_clipboard_text",
+    {
+      text,
+      trace_id: traceId,
+      traceId,
+    },
+    options,
+  );
+};
+
+export const logFrontendError = async (input: {
+  title: string;
+  source: string;
+  message: string;
+  code?: string | null;
+  serial?: string | null;
+  route?: string | null;
+  level?: "error" | "warn";
+  trace_id?: string | null;
+}) => {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  const traceId = input.trace_id?.trim() || createTraceId();
+  try {
+    await tauriInvoke<CommandResponse<boolean>>(
+      "log_frontend_error",
+      {
+        title: input.title,
+        source: input.source,
+        message: input.message,
+        code: input.code ?? null,
+        serial: input.serial ?? null,
+        route: input.route ?? null,
+        level: input.level ?? "error",
+        trace_id: traceId,
+        traceId,
+      },
+      { recordError: false },
+    );
+  } catch (error) {
+    console.warn("Failed to forward frontend error log to backend.", error);
+  }
+};
+
+setErrorRecordSink((record) => {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  void logFrontendError({
+    title: record.title,
+    source: record.source,
+    message: record.message,
+    code: record.code,
+    serial: record.serial,
+    route: record.route,
+    level: "error",
+    trace_id: record.trace_id,
+  });
+});
+
+export const exportDiagnosticsBundle = async (outputDir?: string, frontendErrors?: ErrorRecord[]) => {
+  const traceId = createTraceId();
+  const records = frontendErrors ?? readStoredErrorRecords();
   const payload: Record<string, unknown> = {
     trace_id: traceId,
     traceId,
+    frontend_errors: records,
+    frontendErrors: records,
   };
   if (outputDir && outputDir.trim()) {
     payload.output_dir = outputDir;

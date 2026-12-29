@@ -1,6 +1,5 @@
 import { useMemo, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { isTauriRuntime } from "./tauriEnv";
+import { copyTextToClipboard } from "./clipboard";
 import type { UiNodeInfo } from "./ui_bounds";
 import { buildUiNodeSelectors } from "./uiInspectorSelectors";
 
@@ -112,11 +111,11 @@ const UiInspectorPage = ({
 
   const handleCopySelector = async (label: string, value: string) => {
     try {
-      if (isTauriRuntime()) {
-        await writeText(value);
-      } else if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(value);
-      }
+      await copyTextToClipboard(value, {
+        title: "Copy UI Selector",
+        source: "ui_inspector.copy_selector",
+        serial: activeSerial,
+      });
       setCopiedSelector(label);
       window.setTimeout(() => {
         setCopiedSelector((prev) => (prev === label ? null : prev));

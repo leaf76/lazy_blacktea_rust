@@ -2,6 +2,7 @@ pub mod adb;
 pub mod bluetooth;
 pub mod bugreport_extract;
 pub mod bugreport_logcat;
+pub mod clipboard;
 pub mod commands;
 pub mod config;
 pub mod diagnostics;

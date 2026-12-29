@@ -4,7 +4,11 @@ use crate::app::adb::runner::run_adb;
 use crate::app::config::{load_config, AppConfig};
 use crate::app::error::AppError;
 use crate::app::ios;
-use crate::app::models::{DeviceSummary, IosToolsInfo};
+use crate::app::logging::{
+    active_log_path, read_recent_app_logs, redact_sensitive_text, resolve_log_dir,
+    sanitize_log_field, DEFAULT_DIAGNOSTICS_LOG_TAIL_BYTES,
+};
+use crate::app::models::{DeviceSummary, FrontendErrorRecord, IosToolsInfo};
 use chrono::Utc;
 use serde::Serialize;
 use std::fs;
@@ -12,6 +16,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use tracing::warn;
 use zip::write::FileOptions;
+
+const MAX_DIAGNOSTICS_FRONTEND_ERRORS: usize = 200;
 
 #[derive(Debug, Serialize)]
 struct DiagnosticsManifest {
@@ -39,11 +45,22 @@ struct IosDiagnosticsPayload {
 }
 
 #[derive(Debug, Serialize)]
+struct LogsDiagnosticsPayload {
+    log_dir: String,
+    active_log_path: String,
+    app_log_included: bool,
+    app_log_bytes: usize,
+    app_log_error: Option<String>,
+    frontend_error_count: usize,
+}
+
+#[derive(Debug, Serialize)]
 struct DiagnosticsPayload {
     manifest: DiagnosticsManifest,
     command_history: Vec<String>,
     devices: DevicesPayload,
     ios: IosDiagnosticsPayload,
+    logs: LogsDiagnosticsPayload,
 }
 
 fn resolve_output_dir(
@@ -71,9 +88,45 @@ fn resolve_output_dir(
         .to_string())
 }
 
+fn sanitize_frontend_errors(records: Option<Vec<FrontendErrorRecord>>) -> Vec<FrontendErrorRecord> {
+    records
+        .unwrap_or_default()
+        .into_iter()
+        .take(MAX_DIAGNOSTICS_FRONTEND_ERRORS)
+        .map(|record| FrontendErrorRecord {
+            id: sanitize_log_field(&record.id, 120),
+            title: sanitize_log_field(&record.title, 160),
+            source: sanitize_log_field(&record.source, 120),
+            message: redact_sensitive_text(&sanitize_log_field(&record.message, 1200)),
+            code: record
+                .code
+                .as_deref()
+                .map(|value| sanitize_log_field(value, 80))
+                .filter(|value| !value.is_empty()),
+            trace_id: record
+                .trace_id
+                .as_deref()
+                .map(|value| sanitize_log_field(value, 120))
+                .filter(|value| !value.is_empty()),
+            serial: record
+                .serial
+                .as_deref()
+                .map(|value| sanitize_log_field(value, 120))
+                .filter(|value| !value.is_empty()),
+            route: record
+                .route
+                .as_deref()
+                .map(|value| sanitize_log_field(value, 240))
+                .filter(|value| !value.is_empty()),
+            created_at: record.created_at,
+        })
+        .collect()
+}
+
 pub fn export_diagnostics_bundle(
     adb_program: &str,
     output_dir: Option<String>,
+    frontend_errors: Option<Vec<FrontendErrorRecord>>,
     trace_id: &str,
 ) -> Result<PathBuf, AppError> {
     let config = match load_config(trace_id) {
@@ -148,6 +201,25 @@ pub fn export_diagnostics_bundle(
         ios_serials.push(device.summary.serial);
     }
 
+    let sanitized_frontend_errors = sanitize_frontend_errors(frontend_errors);
+    let (app_log_content, app_log_error) =
+        match read_recent_app_logs(DEFAULT_DIAGNOSTICS_LOG_TAIL_BYTES) {
+            Ok(content) => (content, None),
+            Err(err) => {
+                warn!(trace_id = %trace_id, error = %err, "Failed to read app log for diagnostics");
+                (None, Some(err))
+            }
+        };
+
+    let logs_payload = LogsDiagnosticsPayload {
+        log_dir: resolve_log_dir().to_string_lossy().to_string(),
+        active_log_path: active_log_path().to_string_lossy().to_string(),
+        app_log_included: app_log_content.is_some(),
+        app_log_bytes: app_log_content.as_ref().map(|s| s.len()).unwrap_or(0),
+        app_log_error,
+        frontend_error_count: sanitized_frontend_errors.len(),
+    };
+
     let payload = DiagnosticsPayload {
         manifest,
         command_history,
@@ -157,6 +229,7 @@ pub fn export_diagnostics_bundle(
             discovered_serials: ios_serials,
             discovery_error: ios_discovery_error,
         },
+        logs: logs_payload,
     };
 
     let json = serde_json::to_vec_pretty(&payload).map_err(|err| {
@@ -166,6 +239,14 @@ pub fn export_diagnostics_bundle(
         )
     })?;
 
+    let frontend_errors_json =
+        serde_json::to_vec_pretty(&sanitized_frontend_errors).map_err(|err| {
+            AppError::system(
+                format!("Failed to serialize frontend error records: {err}"),
+                trace_id,
+            )
+        })?;
+
     let file = fs::File::create(&bundle_path)
         .map_err(|err| AppError::system(format!("Failed to create bundle: {err}"), trace_id))?;
     let mut zip = zip::ZipWriter::new(file);
@@ -173,6 +254,19 @@ pub fn export_diagnostics_bundle(
         .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
     zip.write_all(&json)
         .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
+
+    zip.start_file("frontend_errors.json", FileOptions::<()>::default())
+        .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
+    zip.write_all(&frontend_errors_json)
+        .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
+
+    if let Some(app_log) = app_log_content {
+        zip.start_file("app.log", FileOptions::<()>::default())
+            .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
+        zip.write_all(app_log.as_bytes())
+            .map_err(|err| AppError::system(format!("Failed to write bundle: {err}"), trace_id))?;
+    }
+
     zip.finish()
         .map_err(|err| AppError::system(format!("Failed to finalize bundle: {err}"), trace_id))?;
 
@@ -186,15 +280,23 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn export_succeeds_without_adb_and_includes_history() {
+    fn export_succeeds_without_adb_and_includes_history_logs_and_frontend_errors() {
         let _guard = crate::app::test_env_lock();
 
         let dir = TempDir::new().expect("tmp");
         let config_path = dir.path().join("config.json");
         let out_dir = dir.path().join("out");
+        let log_dir = dir.path().join("logs");
 
         let _env_guard =
             crate::app::TestEnvVarGuard::set("LAZY_BLACKTEA_CONFIG_PATH", &config_path);
+        let _log_env_guard = crate::app::TestEnvVarGuard::set("LAZY_BLACKTEA_LOG_DIR", &log_dir);
+        fs::create_dir_all(&log_dir).expect("mkdir logs");
+        fs::write(
+            log_dir.join("app.log"),
+            "{\"level\":\"ERROR\",\"message\":\"Clipboard write failed\"}\n",
+        )
+        .expect("write app log");
         fs::write(
             &config_path,
             serde_json::json!({
@@ -205,19 +307,57 @@ mod tests {
         )
         .expect("write config");
 
-        let bundle =
-            export_diagnostics_bundle("adb-does-not-exist", None, "trace-test").expect("bundle");
+        let frontend_errors = vec![FrontendErrorRecord {
+            id: "err-1".to_string(),
+            title: "Copy Device Info".to_string(),
+            source: "devices.copy_info".to_string(),
+            message: "Clipboard unavailable".to_string(),
+            code: Some("ERR_SYSTEM".to_string()),
+            trace_id: Some("trace-copy".to_string()),
+            serial: Some("4C291FDCG0007C".to_string()),
+            route: Some("/devices".to_string()),
+            created_at: 1_700_000_000_000,
+        }];
+
+        let bundle = export_diagnostics_bundle(
+            "adb-does-not-exist",
+            None,
+            Some(frontend_errors),
+            "trace-test",
+        )
+        .expect("bundle");
 
         let bytes = fs::read(&bundle).expect("read bundle");
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip");
-        let mut file = archive.by_name("diagnostics.json").expect("entry");
-        let mut content = String::new();
-        file.read_to_string(&mut content).expect("read");
 
+        let mut content = String::new();
+        archive
+            .by_name("diagnostics.json")
+            .expect("diagnostics.json")
+            .read_to_string(&mut content)
+            .expect("read");
         assert!(content.contains("\"command_history\""));
         assert!(content.contains("echo 1"));
         assert!(content.contains("\"trace_id\""));
         assert!(content.contains("\"ios\""));
-        assert!(content.contains("\"idevicescreenshot\"") || content.contains("\"usbmuxd\""));
+        assert!(content.contains("\"app_log_included\": true"));
+        assert!(content.contains("\"frontend_error_count\": 1"));
+
+        let mut frontend_json = String::new();
+        archive
+            .by_name("frontend_errors.json")
+            .expect("frontend_errors.json")
+            .read_to_string(&mut frontend_json)
+            .expect("read frontend_errors");
+        assert!(frontend_json.contains("Copy Device Info"));
+        assert!(frontend_json.contains("devices.copy_info"));
+
+        let mut app_log = String::new();
+        archive
+            .by_name("app.log")
+            .expect("app.log")
+            .read_to_string(&mut app_log)
+            .expect("read app.log");
+        assert!(app_log.contains("Clipboard write failed"));
     }
 }

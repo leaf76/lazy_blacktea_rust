@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { copyTextToClipboard } from "./clipboard";
 import { isTauriRuntime } from "./tauriEnv";
 import type {
   BluetoothDiscoveredDeviceRow,
@@ -634,10 +634,13 @@ export const BluetoothMonitorPage = ({
       return;
     }
     try {
-      await writeText(text);
+      await copyTextToClipboard(text, {
+        title: "Copy Bluetooth Data",
+        source: "bluetooth_monitor.copy",
+      });
       setCopyNotice(successMessage);
     } catch {
-      setCopyNotice("Copy failed.");
+      setCopyNotice("Copy failed. Check Task Center errors for details.");
     }
   }, []);
 

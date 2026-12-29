@@ -846,3 +846,8 @@ export type AppConfig = {
   file_gen_output_path: string;
   version: string;
 };
+
+export type ClipboardWriteResult = {
+  method: string;
+  verified: boolean;
+};

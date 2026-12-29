@@ -1879,3 +1879,21 @@ fn append_limited_does_not_split_multibyte_utf8_characters() {
     append_limited(&mut buffer2, "中文字", 5);
     assert_eq!(buffer2, "ab中");
 }
+
+#[test]
+fn log_frontend_error_returns_trace_id_and_handles_empty_fields() {
+    let response = log_frontend_error(
+        "  ".to_string(),
+        "devices.copy_info".to_string(),
+        "Clipboard failed".to_string(),
+        Some("ERR_SYSTEM".to_string()),
+        Some("4C291FDCG0007C".to_string()),
+        Some("/devices".to_string()),
+        Some("error".to_string()),
+        Some("trace-fe-log-1".to_string()),
+    )
+    .expect("log_frontend_error should succeed");
+
+    assert_eq!(response.trace_id, "trace-fe-log-1");
+    assert!(response.data);
+}

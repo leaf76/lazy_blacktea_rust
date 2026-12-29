@@ -19,8 +19,8 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
+import { copyTextToClipboard } from "./clipboard";
 import { ApkInspectionCard } from "./ApkInspectionCard";
 import { CommandPaletteModal } from "./CommandPaletteModal";
 import { DeviceUtilitiesPanel } from "./DeviceUtilitiesPanel";
@@ -1359,6 +1359,7 @@ function App() {
     [hostOs, iosToolsInfo],
   );
   const [githubReportPendingByKey, setGithubReportPendingByKey] = useState<Record<string, boolean>>({});
+  const [diagnosticsExporting, setDiagnosticsExporting] = useState(false);
   const taskStateRef = useRef(taskState);
   const errorStateRef = useRef(errorState);
   useEffect(() => {
@@ -3170,7 +3171,13 @@ function App() {
     const result = await openGithubIssueUrl(url, {
       openUrl,
       openWindow: (targetUrl) => window.open(targetUrl, "_blank", "noopener,noreferrer"),
-      copyText: writeText,
+      copyText: async (text) => {
+        await copyTextToClipboard(text, {
+          title: "Copy GitHub Issue URL",
+          source: "github.copy_issue_url",
+          route: currentRoute,
+        });
+      },
       warn: (message, error) => {
         console.warn(message, error);
       },
@@ -3184,6 +3191,25 @@ function App() {
       },
     });
     return result;
+  };
+
+  const handleExportDiagnosticsBundle = async () => {
+    if (diagnosticsExporting) {
+      return;
+    }
+    setDiagnosticsExporting(true);
+    try {
+      const response = await exportDiagnosticsBundle(undefined, errorStateRef.current.items);
+      const bundlePath = response.data.trim();
+      pushToast(
+        bundlePath ? `Diagnostics exported: ${bundlePath}` : "Diagnostics bundle exported.",
+        "info",
+      );
+    } catch (error) {
+      pushToast(`Diagnostics export failed: ${formatError(error)}`, "error");
+    } finally {
+      setDiagnosticsExporting(false);
+    }
   };
 
   const openGithubIssueWithPrefill = async (
@@ -3208,7 +3234,7 @@ function App() {
     let diagnosticsError: string | null = null;
 
     try {
-      const response = await exportDiagnosticsBundle();
+      const response = await exportDiagnosticsBundle(undefined, errorStateRef.current.items);
       diagnosticsPath = response.data.trim() || null;
     } catch (error) {
       diagnosticsError = formatError(error);
@@ -3610,10 +3636,14 @@ function App() {
 
   const handleCopyCompletionOutputPath = async (path: string) => {
     try {
-      await writeText(path);
+      await copyTextToClipboard(path, {
+        title: "Copy Output Path",
+        source: "tasks.copy_output_path",
+        route: currentRoute,
+      });
       pushToast("Path copied.", "info");
     } catch (error) {
-      pushToast(formatError(error), "error");
+      pushToast(`Copy failed: ${formatError(error)}`, "error");
     }
   };
 
@@ -5644,10 +5674,15 @@ function App() {
 
   const copyAdbCommandLibraryText = async (text: string, successMessage: string) => {
     try {
-      await writeText(text);
+      await copyTextToClipboard(text, {
+        title: "Copy ADB Command",
+        source: "adb_library.copy",
+        serial: activeSerial,
+        route: currentRoute,
+      });
       pushToast(successMessage, "info");
     } catch (error) {
-      pushToast(formatError(error), "error");
+      pushToast(`Copy failed: ${formatError(error)}`, "error");
     }
   };
 
@@ -10119,14 +10154,14 @@ function App() {
       return;
     }
     try {
-      await writeText(content);
-      pushToast(`XML ${uiXmlViewMode === "pretty" ? "pretty" : "raw"} view copied.`, "info");
-    } catch (error) {
-      recordAppError({
+      await copyTextToClipboard(content, {
         title: "Copy UI XML",
         source: "ui_inspector.copy_xml",
-        error,
+        serial: activeSerial,
+        route: currentRoute,
       });
+      pushToast(`XML ${uiXmlViewMode === "pretty" ? "pretty" : "raw"} view copied.`, "info");
+    } catch (error) {
       pushToast(`Copy failed: ${formatError(error)}`, "error");
     }
   };
@@ -11586,10 +11621,15 @@ function App() {
 
   const copyDeviceInfoValue = async (value: string, successMessage: string) => {
     try {
-      await writeText(value);
+      await copyTextToClipboard(value, {
+        title: "Copy Device Info",
+        source: "devices.copy_info",
+        serial: deviceContextMenu?.serial ?? activeSerial,
+        route: currentRoute,
+      });
       pushToast(successMessage, "info");
     } catch (error) {
-      pushToast(formatError(error), "error");
+      pushToast(`Copy failed: ${formatError(error)}`, "error");
     }
   };
 
@@ -11610,11 +11650,16 @@ function App() {
     copiedKey: string,
   ) => {
     try {
-      await writeText(text);
+      await copyTextToClipboard(text, {
+        title: "Copy Dashboard Info",
+        source: "dashboard.copy",
+        serial: activeSerial,
+        route: currentRoute,
+      });
       markDashboardCopied(copiedKey);
       pushToast(successMessage, "info");
     } catch (error) {
-      pushToast(formatError(error), "error");
+      pushToast(`Copy failed: ${formatError(error)}`, "error");
     }
   };
 
@@ -13373,13 +13418,18 @@ function App() {
   const handleCopyTextWithToast = useCallback(
     async (text: string, successMessage: string) => {
       try {
-        await writeText(text);
+        await copyTextToClipboard(text, {
+          title: "Copy Text",
+          source: "ui.copy_text",
+          serial: activeSerial,
+          route: currentRoute,
+        });
         pushToast(successMessage, "info");
       } catch (error) {
-        pushToast(formatError(error), "error");
+        pushToast(`Copy failed: ${formatError(error)}`, "error");
       }
     },
-    [pushToast],
+    [activeSerial, currentRoute, pushToast],
   );
   const handleCopyAppPackage = useCallback(
     async (packageName: string) => {
@@ -14026,6 +14076,13 @@ function App() {
                         disabled={taskState.items.every((task) => task.status === "running")}
                       >
                         Clear completed
+                      </button>
+                      <button
+                        className="ghost"
+                        onClick={() => void handleExportDiagnosticsBundle()}
+                        disabled={diagnosticsExporting}
+                      >
+                        {diagnosticsExporting ? "Exporting..." : "Export Diagnostics"}
                       </button>
                       <button
                         className="ghost"
