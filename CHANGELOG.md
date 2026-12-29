@@ -2,6 +2,18 @@
 
 All notable changes to **Lazy Blacktea (Tauri / Rust)** are documented in this file.
 
+## 0.0.98 - 2026-12-29
+
+### Added
+- **Verified Cross-Platform Clipboard Writer (`write_clipboard_text`)**: Replaced unverified WebView/plugin clipboard calls with a dedicated Rust clipboard pipeline (`clipboard.rs` + `src/clipboard.ts`) that writes and verifies read-back across macOS (`tauri-plugin-clipboard-manager` + UTF-8 `pbcopy`/`pbpaste` fallback), Windows (plugin with transient lock retries), and Linux (Wayland/X11 CLI fallbacks), with 1 MiB bounds and command timeouts.
+- **Persistent Rotating File Logger & Frontend Error Forwarding**: Added `~/.lazy_blacktea/logs/app.log` (2 MiB rotation to `app.log.1`, Unix `0o700`/`0o600` permissions, panic hook, secret redaction, EOF tail reader) and `log_frontend_error` so all frontend command errors, uncaught errors, and boundary crashes persist on disk with `trace_id` correlation.
+- **Upgraded Diagnostics Bundle & Task Center Error UX**: Included `app.log`, `frontend_errors.json`, `adb_program`, `config_error`, and `app_log_truncated` in atomic zip exports (`diagnostics.zip`), added `Export Diagnostics` with quick `Open` / `Copy path` banner, error codes, and per-error `Copy` buttons in Task Center, and added `Go Home & Reload`, `Copy Error Details`, and `Export Diagnostics` actions to `AppErrorBoundary`.
+
+### Fixed
+- **Device Context Menu & Copy Flow**: Lifted the device context menu portal into `App.tsx` so right-click actions work on `/tasks`, `/apk-installer`, and `/bugreport`; resolved clicked device targets accurately; rendered Copy Device Info submenu items live instead of from stale snapshots; fixed `task` source menu actions (`Open Output`); and passed explicit device serials and multi-device visibility flags in Dashboard copy actions.
+- **Frontend Reliability & Error Capture**: Removed debounced/unload `localStorage` error overwrites in favor of cross-window `storage` synchronization and `clearStoredErrorRecords()`; captured startup errors in `main.tsx` with `WeakSet` deduplication; wrapped `openDialog`, `openPath`, popup windows (`window.open` without breaking `null` checks), notifications, updater, and command library failures; added missing `COMMAND_ERROR_META` entries and GitHub issue URL length budgeting; and added `core:window:allow-show`/`unminimize`/`set-focus` Tauri capabilities for popup refocusing.
+- **Backend Process, UTF-8 & Resource Safety**: Fixed bugreport streaming timeout/cancellation and RAII process guard cleanup (preventing permanent per-device locks); raised fallback `adb bugreport` timeout from 10s to 300s; stopped `launch_scrcpy` SIGPIPE/zombie leaks; replaced `exit_code.unwrap_or_default()` across Android/iOS commands with strict `CommandOutput::is_success()`; enforced UTF-8 char-boundary slicing in `config.rs`, `bluetooth/parser.rs`, `commands/mod.rs`, and `files.rs`; streamed split APK extraction with bounded I/O; capped APK icon zip reads; sanitized `serial` in `export_logcat` filenames for Windows wireless targets; and hardened `scheduler.rs` against poisoned mutex panics.
+
 ## 0.0.97 - 2026-11-26
 
 ### Security
